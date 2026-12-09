@@ -1,26 +1,24 @@
-
 import time
 import requests
 
 from .config import settings
 
+BIRDEYE_BASE = "https://public-api.birdeye.so"
 
-BASE = "https://public-api.birdeye.so"
+
+def _birdeye_headers():
+    if not settings.birdeye_api_key:
+        raise RuntimeError("BIRDEYE_API_KEY não configurada.")
+    return {
+        "accept": "application/json",
+        "x-chain": "solana",
+        "X-API-KEY": settings.birdeye_api_key,
+    }
 
 
 def get_candles(symbol: str, mint: str):
-    """
-    Consulta candles de 15 minutos na Birdeye.
-    Possui tratamento de HTTP 429 e erros de conexão.
-    """
-
-    if not settings.birdeye_api_key:
-        raise RuntimeError(
-            "BIRDEYE_API_KEY não configurada."
-        )
-
+    """Consulta candles de 15 minutos na Birdeye, com retry para HTTP 429."""
     now = int(time.time())
-
     params = {
         "address": mint,
         "type": "15m",
@@ -30,152 +28,105 @@ def get_candles(symbol: str, mint: str):
         "currency": "usd",
     }
 
-    headers = {
-        "accept": "application/json",
-        "x-chain": "solana",
-        "X-API-KEY": settings.birdeye_api_key,
-    }
-
     for attempt in range(4):
-
         try:
-
             response = requests.get(
-                f"{BASE}/defi/ohlcv",
+                f"{BIRDEYE_BASE}/defi/ohlcv",
                 params=params,
-                headers=headers,
+                headers=_birdeye_headers(),
                 timeout=25,
             )
-
-            # Tratamento de limite de requisições.
             if response.status_code == 429:
-
-                print(
-                    f"BIRDEYE RATE LIMIT — {symbol}"
-                )
-
-                print(
-                    "Resposta:",
-                    response.text[:1000]
-                )
-
-                print(
-                    "Retry-After:",
-                    response.headers.get("Retry-After")
-                )
-
                 if attempt == 3:
-
                     raise RuntimeError(
-                        "Birdeye 429 após 4 tentativas: "
-                        + response.text[:500]
+                        "Birdeye 429 após 4 tentativas: " + response.text[:300]
                     )
-
-                retry_after = response.headers.get(
-                    "Retry-After"
-                )
-
+                retry_after = response.headers.get("Retry-After")
                 try:
-                    wait = (
-                        float(retry_after)
-                        if retry_after
-                        else 10 * (2 ** attempt)
-                    )
-
+                    wait = float(retry_after) if retry_after else 10 * (2 ** attempt)
                 except ValueError:
                     wait = 10 * (2 ** attempt)
-
-                wait = min(
-                    max(wait, 5),
-                    120
-                )
-
-                print(
-                    f"{symbol}: nova tentativa em {wait}s"
-                )
-
-                time.sleep(wait)
-
+                time.sleep(min(max(wait, 5), 120))
                 continue
 
-            # Outros erros HTTP.
             if not response.ok:
-
                 raise RuntimeError(
-                    f"Birdeye HTTP {response.status_code}: "
-                    f"{response.text[:500]}"
+                    f"Birdeye HTTP {response.status_code}: {response.text[:300]}"
                 )
 
             payload = response.json()
-
-            items = (
-                (payload.get("data") or {}).get("items")
-                or []
-            )
-
+            items = (payload.get("data") or {}).get("items") or []
             candles = []
-
             for item in items:
-
                 try:
-
                     candles.append({
-                        "time": int(
-                            item.get(
-                                "unixTime",
-                                item.get("unix_time")
-                            )
-                        ),
-
+                        "time": int(item.get("unixTime", item.get("unix_time"))),
                         "open": float(item["o"]),
                         "high": float(item["h"]),
                         "low": float(item["l"]),
                         "close": float(item["c"]),
-
-                        "volume": float(
-                            item.get("v", 0) or 0
-                        ),
+                        "volume": float(item.get("v", 0) or 0),
                     })
-
-                except (
-                    TypeError,
-                    ValueError,
-                    KeyError
-                ):
-
+                except (TypeError, ValueError, KeyError):
                     continue
 
-            candles.sort(
-                key=lambda x: x["time"]
-            )
-
+            candles.sort(key=lambda candle: candle["time"])
             if len(candles) < 35:
-
                 raise RuntimeError(
-                    f"{symbol}: histórico insuficiente "
-                    f"({len(candles)} candles)."
+                    f"{symbol}: histórico insuficiente ({len(candles)} candles)."
                 )
-
             return candles
 
         except requests.RequestException as exc:
-
             if attempt == 3:
-
                 raise RuntimeError(
-                    "Falha de conexão Birdeye: "
-                    f"{type(exc).__name__}"
+                    f"Falha de conexão Birdeye: {type(exc).__name__}"
                 ) from None
+            time.sleep(3 * (attempt + 1))
 
-            wait = 3 * (attempt + 1)
+    raise RuntimeError(f"{symbol}: não foi possível obter candles.")
 
-            print(
-                f"{symbol}: erro de conexão. "
-                f"Nova tentativa em {wait}s."
-            )
 
-            time.sleep(wait)
+def get_wallet_token_balance():
+    """
+    Lê exclusivamente o saldo do mint xHYPE na carteira pública.
+    Não assina nem envia transações. Falha fechada: sem saldo confirmado,
+    o agente não abre novas posições.
+    """
+    if not settings.wallet_address or not settings.xhype_mint:
+        raise RuntimeError("WALLET_ADDRESS ou XHYPE_MINT não configurado.")
 
-    raise RuntimeError(
-        f"{symbol}: não foi possível obter candles."
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getTokenAccountsByOwner",
+        "params": [
+            settings.wallet_address,
+            {"mint": settings.xhype_mint},
+            {"encoding": "jsonParsed", "commitment": "confirmed"},
+        ],
+    }
+    response = requests.post(
+        settings.solana_rpc_url, json=payload, timeout=25
     )
+    response.raise_for_status()
+    result = response.json()
+    if result.get("error"):
+        raise RuntimeError(f"Erro RPC Solana: {result['error']}")
+
+    accounts = (result.get("result") or {}).get("value") or []
+    total = 0.0
+    for account in accounts:
+        info = (
+            account.get("account", {})
+            .get("data", {})
+            .get("parsed", {})
+            .get("info", {})
+        )
+        token_amount = info.get("tokenAmount", {})
+        amount = token_amount.get("uiAmountString")
+        if amount is None:
+            amount = token_amount.get("uiAmount")
+        if amount is not None:
+            total += float(amount)
+    return total
