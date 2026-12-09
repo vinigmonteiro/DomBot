@@ -1,90 +1,181 @@
 
-def cycle():
-    logging.info("Iniciando ciclo em modo %s", settings.mode)
+import time
+import requests
 
-    # Inicializa os dados antes de consultar os ativos.
-    market_data = {}
+from .config import settings
 
-    # Consulta os ativos, um por vez.
-    for symbol, mint in settings.watchlist.items():
+
+BASE = "https://public-api.birdeye.so"
+
+
+def get_candles(symbol: str, mint: str):
+    """
+    Consulta candles de 15 minutos na Birdeye.
+    Possui tratamento de HTTP 429 e erros de conexão.
+    """
+
+    if not settings.birdeye_api_key:
+        raise RuntimeError(
+            "BIRDEYE_API_KEY não configurada."
+        )
+
+    now = int(time.time())
+
+    params = {
+        "address": mint,
+        "type": "15m",
+        "time_from": now - settings.candle_limit * 15 * 60,
+        "time_to": now,
+        "limit": min(settings.candle_limit, 1000),
+        "currency": "usd",
+    }
+
+    headers = {
+        "accept": "application/json",
+        "x-chain": "solana",
+        "X-API-KEY": settings.birdeye_api_key,
+    }
+
+    for attempt in range(4):
+
         try:
-            candles = get_candles(symbol, mint)
-            market_data[symbol] = candles
 
-            logging.info(
-                "%s: %s candles recebidos.",
-                symbol,
-                len(candles)
+            response = requests.get(
+                f"{BASE}/defi/ohlcv",
+                params=params,
+                headers=headers,
+                timeout=25,
             )
 
-        except Exception as exc:
-            logging.exception(
-                "Falha ao consultar %s: %s",
-                symbol,
-                exc
-            )
+            # Tratamento de limite de requisições.
+            if response.status_code == 429:
 
-            send(
-                f"⚠️ Falha de dados para {symbol}: {exc}"
-            )
-
-        # Pausa entre consultas para respeitar a API.
-        time.sleep(3)
-
-    # Gerencia posições simuladas com os dados recebidos.
-    manage_paper_positions(market_data)
-
-    # Analisa oportunidades.
-    for symbol, candles in market_data.items():
-        try:
-            signal = analyze(symbol, candles)
-
-            if not signal:
-                continue
-
-            if has_signal(symbol, signal["candle_time"]):
-                continue
-
-            daily_loss = realized_loss_since("day")
-            weekly_loss = realized_loss_since("week")
-
-            if (
-                daily_loss >= settings.daily_loss_limit_usd
-                or weekly_loss >= settings.weekly_loss_limit_usd
-            ):
-                send(
-                    f"⛔ Sinal {symbol} bloqueado: "
-                    "limite de perda diária/semanal atingido."
+                print(
+                    f"BIRDEYE RATE LIMIT — {symbol}"
                 )
-                continue
 
-            if len(open_positions()) >= settings.max_positions:
-                send(
-                    f"ℹ️ Sinal {symbol} ignorado: "
-                    "limite de posições simultâneas atingido."
+                print(
+                    "Resposta:",
+                    response.text[:1000]
                 )
+
+                print(
+                    "Retry-After:",
+                    response.headers.get("Retry-After")
+                )
+
+                if attempt == 3:
+
+                    raise RuntimeError(
+                        "Birdeye 429 após 4 tentativas: "
+                        + response.text[:500]
+                    )
+
+                retry_after = response.headers.get(
+                    "Retry-After"
+                )
+
+                try:
+                    wait = (
+                        float(retry_after)
+                        if retry_after
+                        else 10 * (2 ** attempt)
+                    )
+
+                except ValueError:
+                    wait = 10 * (2 ** attempt)
+
+                wait = min(
+                    max(wait, 5),
+                    120
+                )
+
+                print(
+                    f"{symbol}: nova tentativa em {wait}s"
+                )
+
+                time.sleep(wait)
+
                 continue
 
-            row_id = add_signal(signal)
+            # Outros erros HTTP.
+            if not response.ok:
 
-            send(
-                f"🧪 NOVO SINAL SIMULADO #{row_id} — {symbol}\n"
-                f"Estratégia: {signal['kind']}\n"
-                f"Entrada: ${signal['entry']:.6f}\n"
-                f"Stop: ${signal['stop']:.6f}\n"
-                f"Alvo: ${signal['target']:.6f}\n"
-                f"Valor simulado: ${signal['notional']:.2f}\n"
-                f"Risco: ${signal['risk']:.2f} | "
-                f"R:R {signal['rr']:.1f}:1\n"
-                f"Motivo: {signal['reason']}\n"
-                "Nenhuma ordem real foi enviada."
+                raise RuntimeError(
+                    f"Birdeye HTTP {response.status_code}: "
+                    f"{response.text[:500]}"
+                )
+
+            payload = response.json()
+
+            items = (
+                (payload.get("data") or {}).get("items")
+                or []
             )
 
-        except Exception as exc:
-            logging.exception(
-                "Erro analisando %s: %s",
-                symbol,
-                exc
+            candles = []
+
+            for item in items:
+
+                try:
+
+                    candles.append({
+                        "time": int(
+                            item.get(
+                                "unixTime",
+                                item.get("unix_time")
+                            )
+                        ),
+
+                        "open": float(item["o"]),
+                        "high": float(item["h"]),
+                        "low": float(item["l"]),
+                        "close": float(item["c"]),
+
+                        "volume": float(
+                            item.get("v", 0) or 0
+                        ),
+                    })
+
+                except (
+                    TypeError,
+                    ValueError,
+                    KeyError
+                ):
+
+                    continue
+
+            candles.sort(
+                key=lambda x: x["time"]
             )
 
-    logging.info("Ciclo concluído.")
+            if len(candles) < 35:
+
+                raise RuntimeError(
+                    f"{symbol}: histórico insuficiente "
+                    f"({len(candles)} candles)."
+                )
+
+            return candles
+
+        except requests.RequestException as exc:
+
+            if attempt == 3:
+
+                raise RuntimeError(
+                    "Falha de conexão Birdeye: "
+                    f"{type(exc).__name__}"
+                ) from None
+
+            wait = 3 * (attempt + 1)
+
+            print(
+                f"{symbol}: erro de conexão. "
+                f"Nova tentativa em {wait}s."
+            )
+
+            time.sleep(wait)
+
+    raise RuntimeError(
+        f"{symbol}: não foi possível obter candles."
+    )
