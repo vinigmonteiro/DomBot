@@ -1,0 +1,40 @@
+services:
+  - type: worker
+    name: solana-trading-agent-paper
+    runtime: docker
+    dockerfilePath: ./solana-trading-agent/Dockerfile
+    dockerContext: ./solana-trading-agent
+    plan: starter
+    disk:
+      name: trading-agent-data
+      mountPath: /app/data
+      sizeGB: 1
+    envVars:
+      - key: MODE
+        value: paper
+      - key: POLL_MINUTES
+        value: "15"
+      - key: DB_PATH
+        value: /app/data/trading.db
+      - key: RISK_USD
+        value: "10"
+      - key: EXCEPTIONAL_RISK_USD
+        value: "100"
+      - key: MAX_ORDER_USD
+        value: "250"
+      - key: MIN_RR
+        value: "2"
+      - key: MAX_POSITIONS
+        value: "2"
+      - key: DAILY_LOSS_LIMIT_USD
+        value: "15"
+      - key: WEEKLY_LOSS_LIMIT_USD
+        value: "30"
+      - key: BIRDEYE_API_KEY
+        sync: false
+      - key: XHYPE_MINT
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
