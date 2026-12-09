@@ -4,39 +4,48 @@ from dataclasses import dataclass
 def _float(name: str, default: float) -> float:
     try:
         return float(os.getenv(name, str(default)))
-    except ValueError:
+    except (TypeError, ValueError):
         return default
 
 def _int(name: str, default: int) -> int:
     try:
         return int(os.getenv(name, str(default)))
-    except ValueError:
+    except (TypeError, ValueError):
         return default
 
 @dataclass(frozen=True)
 class Settings:
+    # Este agente é deliberadamente restrito à simulação.
     mode: str = os.getenv("MODE", "paper").lower()
     poll_minutes: int = _int("POLL_MINUTES", 15)
     birdeye_api_key: str = os.getenv("BIRDEYE_API_KEY", "")
     telegram_bot_token: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
     telegram_chat_id: str = os.getenv("TELEGRAM_CHAT_ID", "")
-    xhype_mint: str = os.getenv("XHYPE_MINT", "").strip()
-    sol_mint: str = os.getenv("SOL_MINT", "So11111111111111111111111111111111111111112")
-    risk_usd: float = _float("RISK_USD", 10)
-    exceptional_risk_usd: float = _float("EXCEPTIONAL_RISK_USD", 100)
-    max_order_usd: float = _float("MAX_ORDER_USD", 250)
-    min_rr: float = _float("MIN_RR", 2)
-    max_positions: int = _int("MAX_POSITIONS", 2)
-    daily_loss_limit_usd: float = _float("DAILY_LOSS_LIMIT_USD", 15)
-    weekly_loss_limit_usd: float = _float("WEEKLY_LOSS_LIMIT_USD", 30)
+
+    xhype_mint: str = os.getenv(
+        "XHYPE_MINT", "7ga6rtE9qSb3wdEiDCpTu2kHqoGVfT52jD8ign1rYTvx"
+    ).strip()
+    wallet_address: str = os.getenv(
+        "WALLET_ADDRESS", "CgLkDS6mMwJYYEdJsYuhp2vxiN5SxN6qAfmPXsxcP8JN"
+    ).strip()
+    solana_rpc_url: str = os.getenv(
+        "SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com"
+    ).strip()
+
+    # Perfil paper agressivo: percentual do patrimônio em xHYPE.
+    risk_pct: float = _float("RISK_PCT", 0.05)
+    daily_loss_pct: float = _float("DAILY_LOSS_PCT", 0.05)
+    weekly_loss_pct: float = _float("WEEKLY_LOSS_PCT", 0.10)
+    min_rr: float = _float("MIN_RR", 2.5)
+    max_rr: float = _float("MAX_RR", 3.0)
+    stop_atr_multiple: float = _float("STOP_ATR_MULTIPLE", 2.0)
+    max_positions: int = _int("MAX_POSITIONS", 5)
     candle_limit: int = _int("CANDLE_LIMIT", 120)
     db_path: str = os.getenv("DB_PATH", "data/trading.db")
 
     @property
     def watchlist(self):
-        items = {"SOL": self.sol_mint}
-        if self.xhype_mint:
-            items["xHYPE"] = self.xhype_mint
-        return items
+        # Não consulta nem negocia SOL ou outros tokens.
+        return {"xHYPE": self.xhype_mint}
 
 settings = Settings()
