@@ -35,6 +35,31 @@ def get_candles(symbol: str, mint: str):
             )
 
             if response.status_code == 429:
+    print("BIRDEYE RATE LIMIT")
+    print("Resposta:", response.text[:1000])
+    print("Headers:", {
+        "Retry-After": response.headers.get("Retry-After"),
+        "X-RateLimit-Limit": response.headers.get("X-RateLimit-Limit"),
+        "X-RateLimit-Remaining": response.headers.get("X-RateLimit-Remaining"),
+        "X-RateLimit-Reset": response.headers.get("X-RateLimit-Reset"),
+    })
+
+    if attempt == 3:
+        raise RuntimeError(
+            f"Birdeye 429 após 4 tentativas: {response.text[:500]}"
+        )
+
+    retry_after = response.headers.get("Retry-After")
+
+    try:
+        wait = float(retry_after) if retry_after else 10 * (2 ** attempt)
+    except ValueError:
+        wait = 10 * (2 ** attempt)
+
+    wait = min(max(wait, 5), 120)
+    print(f"{symbol}: nova tentativa em {wait}s")
+    time.sleep(wait)
+    continue
                 if attempt == 3:
                     raise RuntimeError(
                         f"Birdeye 429 após 4 tentativas: {response.text[:500]}"
