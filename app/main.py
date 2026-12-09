@@ -33,12 +33,14 @@ def manage_paper_positions(market_data):
 def cycle():
     logging.info("Iniciando ciclo em modo %s", settings.mode)
     market_data = {}
-    for symbol, mint in settings.watchlist.items():
-        try:
-            market_data[symbol] = get_candles(symbol, mint)
-        except Exception as exc:
-            logging.exception("Falha ao consultar %s: %s", symbol, exc)
-            send(f"⚠️ Solana Trading Agent: falha de dados para {symbol}: {exc}")
+for symbol, mint in settings.watchlist.items():
+    try:
+        market_data[symbol] = get_candles(symbol, mint)
+    except Exception as exc:
+        logging.exception("Falha ao consultar %s: %s", symbol, exc)
+        send(f"⚠️ Falha de dados para {symbol}: {exc}")
+
+    time.sleep(3)
     manage_paper_positions(market_data)
 
     for symbol, candles in market_data.items():
