@@ -45,7 +45,9 @@ class Settings:
     min_rr: float = _float("MIN_RR", 2.5)
     max_rr: float = _float("MAX_RR", 3.0)
     stop_atr_multiple: float = _float("STOP_ATR_MULTIPLE", 2.0)
-    max_positions: int = _int("MAX_POSITIONS", 5)
+    # Preferência operacional: no mínimo 5 posições simultâneas.
+    # Evita que um MAX_POSITIONS antigo no Render (ex.: 2) reduza o limite.
+    max_positions: int = max(5, _int("MAX_POSITIONS", 5))
     candle_limit: int = _int("CANDLE_LIMIT", 120)
     db_path: str = os.getenv("DB_PATH", "data/trading.db")
 
