@@ -3,7 +3,7 @@ from datetime import datetime
 from statistics import mean
 from zoneinfo import ZoneInfo
 from .config import settings
-from .market import get_candles, get_wallet_token_balance
+from .market import get_candles, get_wallet_token_balance, get_hype_candles
 from .strategy import evaluate
 from .storage import (has_signal, open_positions, add_signal, close_position,
     get_daily_report, daily_report_already_sent, mark_daily_report_sent,
@@ -41,6 +41,70 @@ def _trend(candles):
     else: label = 'LATERAL / MISTA'
     return f"{label} | SMA20 ${sma20:.8f} | SMA50 ${sma50:.8f}"
 
+
+def _pearson(xs, ys):
+    if len(xs) != len(ys) or len(xs) < 10:
+        return None
+    mx, my = mean(xs), mean(ys)
+    dx, dy = [v - mx for v in xs], [v - my for v in ys]
+    denom = (sum(v * v for v in dx) * sum(v * v for v in dy)) ** 0.5
+    return sum(a * b for a, b in zip(dx, dy)) / denom if denom else None
+
+
+def _hyperliquid_context(xhype_candles, hype_candles):
+    """Compara retornos de candles fechadas com timestamps coincidentes."""
+    if not hype_candles or len(hype_candles) < 50:
+        return {"available": False, "reason": "Histórico HYPE insuficiente."}
+    xdata, hdata = xhype_candles[:-1], hype_candles[:-1]
+    xmap = {c["time"]: c for c in xdata}
+    hmap = {c["time"]: c for c in hdata}
+    common = sorted(set(xmap) & set(hmap))
+    paired_x, paired_h = [], []
+    for previous, current in zip(common, common[1:]):
+        if current - previous != 15 * 60:
+            continue
+        xp, xc = xmap[previous]["close"], xmap[current]["close"]
+        hp, hc = hmap[previous]["close"], hmap[current]["close"]
+        if min(xp, xc, hp, hc) <= 0:
+            continue
+        paired_x.append((xc / xp) - 1)
+        paired_h.append((hc / hp) - 1)
+    corr = _pearson(paired_x[-50:], paired_h[-50:])
+    closes = [c["close"] for c in hdata]
+    if len(closes) < 50:
+        return {"available": False, "reason": "Histórico HYPE insuficiente."}
+    sma20, sma50 = mean(closes[-20:]), mean(closes[-50:])
+    last = hdata[-1]
+    if last["close"] > sma20 > sma50:
+        bias = "ALTA"
+    elif last["close"] < sma20 < sma50:
+        bias = "BAIXA"
+    else:
+        bias = "LATERAL / MISTA"
+    xlast = xdata[-1]
+    xcloses = [c["close"] for c in xdata]
+    xsma20, xsma50 = mean(xcloses[-20:]), mean(xcloses[-50:])
+    if xlast["close"] > xsma20 > xsma50:
+        xbias = "ALTA"
+    elif xlast["close"] < xsma20 < xsma50:
+        xbias = "BAIXA"
+    else:
+        xbias = "LATERAL / MISTA"
+    if xbias == bias and bias in ("ALTA", "BAIXA"):
+        agreement = "ALINHADOS"
+    elif xbias in ("ALTA", "BAIXA") and bias in ("ALTA", "BAIXA") and xbias != bias:
+        agreement = "DIVERGÊNCIA"
+    else:
+        agreement = "SEM CONFIRMAÇÃO"
+    change_1h = ((last["close"] / hdata[-5]["close"]) - 1) * 100
+    return {
+        "available": True, "price": last["close"], "trend": bias,
+        "sma20": sma20, "sma50": sma50, "change_1h_pct": change_1h,
+        "correlation": corr, "correlation_samples": len(paired_x[-50:]),
+        "xhype_trend": xbias, "agreement": agreement,
+    }
+
+
 def send_hourly_report_if_due():
     global latest_snapshot
     now = datetime.now(SAO_PAULO)
@@ -73,6 +137,16 @@ def send_hourly_report_if_due():
         '',
         f"Posições abertas: {len(positions)}/{settings.max_positions}",
     ]
+    hctx = snap.get('hyperliquid', {"available": False, "reason": "Sem dados HYPE."})
+    if hctx.get("available"):
+        corr_text = f"{hctx['correlation']:.3f}" if hctx.get("correlation") is not None else "indisponível"
+        lines[6:6] = [
+            f"HYPE Hyperliquid: ${hctx['price']:.6f} | tendência {hctx['trend']}",
+            f"Variação HYPE (1h): {hctx['change_1h_pct']:+.2f}% | correlação xHYPE/HYPE: {corr_text} ({hctx['correlation_samples']} pares)",
+            f"Confirmação conjunta: {hctx['agreement']} (xHYPE: {hctx['xhype_trend']})",
+        ]
+    else:
+        lines[6:6] = [f"HYPE Hyperliquid: indisponível — {hctx.get('reason', 'falha na consulta')}"]
     if positions:
         for p in positions:
             upnl = (price - float(p['entry'])) * float(p['quantity'])
@@ -108,6 +182,14 @@ def cycle():
     equity = balance * price
     logging.info('Saldo xHYPE: %.8f | preço ref.: $%.8f | patrimônio-base: $%.2f', balance, price, equity)
     market_data = {'xHYPE': candles}
+    hype_context = {"available": False, "reason": "Consulta ainda não realizada."}
+    try:
+        hype_candles = get_hype_candles()
+        logging.info("HYPE Hyperliquid: %s candles recebidos.", len(hype_candles))
+        hype_context = _hyperliquid_context(candles, hype_candles)
+    except Exception as exc:
+        logging.warning("Não foi possível obter contexto HYPE: %s", type(exc).__name__)
+        hype_context = {"available": False, "reason": f"consulta falhou ({type(exc).__name__})"}
     manage_paper_positions(market_data)
     positions = _xhype_positions()
     committed = sum(float(p['entry']) * float(p['quantity']) for p in positions)
@@ -124,7 +206,7 @@ def cycle():
         else:
             row_id = add_signal(signal)
             send(f"🧪 NOVO SINAL PAPER #{row_id} — xHYPE\nEstratégia: {signal['kind']}\nPatrimônio-base: ${equity:.2f}\nEntrada: ${signal['entry']:.8f}\nStop: ${signal['stop']:.8f}\nAlvo: ${signal['target']:.8f}\nPosição: ${signal['notional']:.2f}\nRisco: ${signal['risk']:.2f} ({settings.risk_pct:.1%})\nR:R: {signal['rr']:.2f}:1\nNenhuma ordem real enviada.")
-    latest_snapshot = {'price': price, 'balance': balance, 'equity': equity, 'trend': _trend(candles), 'signal': signal, 'diagnostics': diagnostics}
+    latest_snapshot = {'price': price, 'balance': balance, 'equity': equity, 'trend': _trend(candles), 'signal': signal, 'diagnostics': diagnostics, 'hyperliquid': hype_context}
     send_hourly_report_if_due()
     send_daily_report_if_due()
     logging.info('Ciclo xHYPE concluído.')
