@@ -9,6 +9,7 @@ from .storage import (has_signal, open_positions, add_signal, close_position,
     get_daily_report, daily_report_already_sent, mark_daily_report_sent,
     get_trade_counts, hourly_report_already_sent, mark_hourly_report_sent)
 from .telegram import send
+from .analytics_history import record_context, get_context_summary
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 SAO_PAULO = ZoneInfo("America/Sao_Paulo")
@@ -239,6 +240,23 @@ def send_hourly_report_if_due():
         ]
     else:
         lines[6:6] = [f"HYPE Hyperliquid: indisponível — {hctx.get('reason', 'falha na consulta')}"]
+
+    # Histórico persistente das métricas, sem interferir nos gatilhos da estratégia.
+    history = get_context_summary(24)
+    readings = int(history.get('readings') or 0)
+    if readings:
+        def _avg_label(key, suffix=''):
+            value = history.get(key)
+            return f"{value:+.3f}{suffix}" if value is not None else 'n/d'
+        lines += [
+            '', f"📚 Histórico HYPE/xHYPE (últimas 24h): {readings} leituras",
+            f"Médias históricas — corr. 15m {_avg_label('avg_corr_15m')} | 1h {_avg_label('avg_corr_1h')} | 4h {_avg_label('avg_corr_4h')}",
+            f"Beta médio — 1h {_avg_label('avg_beta_1h', 'x')} | 4h {_avg_label('avg_beta_4h', 'x')} (referência teórica: 3,00x)",
+            f"Contexto nas leituras: {int(history.get('aligned') or 0)} alinhadas | {int(history.get('divergences') or 0)} divergências | {int(history.get('unconfirmed') or 0)} sem confirmação",
+        ]
+    else:
+        lines += ['', '📚 Histórico HYPE/xHYPE: coletando leituras; resumo de 24h ainda indisponível.']
+
     if positions:
         for p in positions:
             upnl = (price - float(p['entry'])) * float(p['quantity'])
@@ -283,6 +301,12 @@ def cycle():
     except Exception as exc:
         logging.warning("Não foi possível obter contexto HYPE: %s", type(exc).__name__)
         hype_context = {"available": False, "reason": f"consulta falhou ({type(exc).__name__})"}
+    try:
+        if record_context(hype_context, xhype_price=price):
+            logging.info("Histórico HYPE/xHYPE atualizado no SQLite.")
+    except Exception:
+        # A gravação analítica nunca deve interromper o ciclo paper principal.
+        logging.exception("Falha ao gravar histórico analítico HYPE/xHYPE.")
     manage_paper_positions(market_data)
     positions = _xhype_positions()
     committed = sum(float(p['entry']) * float(p['quantity']) for p in positions)
