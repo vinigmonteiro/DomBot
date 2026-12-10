@@ -386,7 +386,12 @@ def cycle():
         wallet_balance = None  # não consulta nem sincroniza carteira real após a inicialização
     closed = close_triggered(candles[-2])
     for item in closed:
-        send(f"📕 PAPER {item['side']} ENCERRADO #{item['id']} — {item['reason']}\nSaída: ${item['exit']:.8f}\nResultado: {_pnl_label(item['pnl'])}")
+        detail = ''
+        if item['side'] == 'SELL':
+            detail = (f"\nRecompra com caixa disponível: {item['quantity_rebought']:.8f} xHYPE"
+                      f"\nRedução definitiva do inventário: {item['quantity_not_rebought']:.8f} xHYPE"
+                      f"\nCaixa utilizado: US${item['cash_used_to_close']:.2f}")
+        send(f"📕 PAPER {item['side']} ENCERRADO #{item['id']} — {item['reason']}\nSaída: ${item['exit']:.8f}\nResultado: {_pnl_label(item['pnl'])}{detail}")
 
     pf = portfolio_snapshot(price)
     equity = pf['equity']

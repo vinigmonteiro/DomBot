@@ -48,5 +48,46 @@ class PortfolioTests(unittest.TestCase):
         self.assertGreaterEqual(after_close['cash_free'], 0)
         self.assertAlmostEqual(after_close['xhype_free'], 500.0)
 
+    def test_sell_stop_rebuys_only_what_available_cash_can_pay(self):
+        initialize(500.0, 0.5)
+        trade_id, error = open_trade({'side':'SELL','kind':'TEST_STOP','entry':0.5,
+            'stop':0.55,'target':0.35,'quantity':100.0,'notional':50.0,
+            'risk':5.0,'rr':3.0,'candle_time':123458})
+        self.assertIsNone(error)
+
+        # Stop a 0.55: US$50 de caixa compra somente 90.909... tokens.
+        closed = close_triggered({'low':0.54,'high':0.56})
+        self.assertEqual(len(closed), 1)
+        item = closed[0]
+        expected_rebuy = 50.0 / 0.55
+        self.assertAlmostEqual(item['quantity_rebought'], expected_rebuy, places=8)
+        self.assertAlmostEqual(item['quantity_not_rebought'], 100.0 - expected_rebuy, places=8)
+        self.assertAlmostEqual(item['cash_used_to_close'], 50.0, places=8)
+        self.assertAlmostEqual(item['pnl'], -5.0, places=8)
+
+        after = snapshot(0.55)
+        self.assertAlmostEqual(after['xhype_free'], 400.0 + expected_rebuy, places=8)
+        self.assertAlmostEqual(after['cash_free'], 0.0, places=8)
+        self.assertGreaterEqual(after['xhype_free'], 0.0)
+        self.assertGreaterEqual(after['cash_free'], 0.0)
+        with _db() as db:
+            row = db.execute('SELECT status, quantity_rebought, quantity_not_rebought, cash_used_to_close FROM paper_trades WHERE id=?', (trade_id,)).fetchone()
+        self.assertEqual(row['status'], 'CLOSED')
+        self.assertAlmostEqual(row['quantity_rebought'], expected_rebuy, places=8)
+        self.assertAlmostEqual(row['quantity_not_rebought'], 100.0 - expected_rebuy, places=8)
+
+    def test_sell_stop_does_not_sell_extra_inventory_to_fund_rebuy(self):
+        initialize(500.0, 0.5)
+        _, error = open_trade({'side':'SELL','kind':'TEST_STOP','entry':0.5,
+            'stop':0.55,'target':0.35,'quantity':100.0,'notional':50.0,
+            'risk':5.0,'rr':3.0,'candle_time':123459})
+        self.assertIsNone(error)
+        close_triggered({'low':0.54,'high':0.56})
+        after = snapshot(0.55)
+        # O inventário livre inicial após a venda é 400; só entram tokens
+        # comprados com os US$50 recebidos. Nenhum token extra é vendido.
+        self.assertAlmostEqual(after['xhype_free'], 400.0 + 50.0/0.55, places=8)
+        self.assertAlmostEqual(after['cash_free'], 0.0, places=8)
+
 if __name__ == '__main__':
     unittest.main()

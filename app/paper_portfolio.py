@@ -48,11 +48,16 @@ def _db():
         close_reason TEXT,
         UNIQUE(side, candle_time)
     )""")
-    # Migração aditiva: guarda a justificativa/indicadores exatamente na abertura.
+    # Migrações aditivas: preservam operações e saldos já existentes.
     trade_columns = {row["name"] for row in db.execute("PRAGMA table_info(paper_trades)").fetchall()}
-    for column in ("decision_context_json",):
-        if column not in trade_columns:
-            db.execute(f"ALTER TABLE paper_trades ADD COLUMN {column} TEXT")
+    if "decision_context_json" not in trade_columns:
+        db.execute("ALTER TABLE paper_trades ADD COLUMN decision_context_json TEXT")
+    if "quantity_rebought" not in trade_columns:
+        db.execute("ALTER TABLE paper_trades ADD COLUMN quantity_rebought REAL")
+    if "quantity_not_rebought" not in trade_columns:
+        db.execute("ALTER TABLE paper_trades ADD COLUMN quantity_not_rebought REAL")
+    if "cash_used_to_close" not in trade_columns:
+        db.execute("ALTER TABLE paper_trades ADD COLUMN cash_used_to_close REAL")
     db.execute("CREATE INDEX IF NOT EXISTS idx_paper_trades_status ON paper_trades(status)")
     # Histórico adicional de patrimônio; não altera nem remove tabelas antigas.
     db.execute("""CREATE TABLE IF NOT EXISTS paper_equity_history (
@@ -163,7 +168,12 @@ def save_decision_context(trade_id: int, context: dict):
 
 
 def close_triggered(candle):
-    """Fecha operações paper. Se SELL stop exigir caixa adicional, vende xHYPE livre para cobrir."""
+    """Encerra operações PAPER sem criar caixa ou inventário.
+
+    Para SELL, recompra somente a quantidade que o caixa livre consegue pagar.
+    Nunca vende xHYPE adicional para financiar a recompra. A diferença entre
+    quantidade vendida e recomprada fica registrada como inventário liquidado.
+    """
     closed = []
     with _db() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -179,32 +189,54 @@ def close_triggered(candle):
             else:
                 if candle['high'] >= t['stop']: exit_price, reason = float(t['stop']), 'STOP'
                 elif candle['low'] <= t['target']: exit_price, reason = float(t['target']), 'ALVO'
-            if exit_price is None: continue
+            if exit_price is None:
+                continue
+
             qty = float(t['quantity'])
+            quantity_rebought = 0.0
+            quantity_not_rebought = 0.0
+            cash_used = 0.0
             if side == 'BUY':
+                # BUY representa inventário adquirido; a saída vende o inventário
+                # original e credita o caixa correspondente.
+                if xfree + 1e-12 < qty:
+                    # Falha fechada: não inventa inventário para encerrar.
+                    continue
                 xfree -= qty
                 cash += qty * exit_price
                 pnl = (exit_price - float(t['entry'])) * qty
             else:
-                cost = qty * exit_price
-                if cash < cost:
-                    shortage = cost - cash
-                    extra_qty = shortage / exit_price
-                    if xfree + 1e-12 < extra_qty:
-                        # Falha fechada: não inventa crédito nem permite saldo negativo.
-                        continue
-                    xfree -= extra_qty
-                    cash += extra_qty * exit_price
-                cash -= cost
-                xfree += qty
+                # Venda inicial já debitou o inventário e creditou o caixa.
+                # Recompra limitada ao caixa total realmente disponível agora.
+                affordable_qty = max(0.0, cash / exit_price) if exit_price > 0 else 0.0
+                quantity_rebought = min(qty, affordable_qty)
+                cash_used = quantity_rebought * exit_price
+                quantity_not_rebought = max(0.0, qty - quantity_rebought)
+                xfree += quantity_rebought
+                cash = max(0.0, cash - cash_used)
+                # P&L econômico versus manter o inventário: considera a quantidade
+                # originalmente vendida, inclusive a parcela não recomprada.
                 pnl = (float(t['entry']) - exit_price) * qty
-            db.execute("UPDATE paper_trades SET status='CLOSED', exit_price=?, pnl=?, closed_at=?, close_reason=? WHERE id=?",
-                       (exit_price, pnl, int(time.time()), reason, t['id']))
-            closed.append({'id': t['id'], 'side': side, 'exit': exit_price, 'pnl': pnl, 'reason': reason})
-        db.execute("UPDATE paper_portfolio SET xhype_free=?, cash_free=? WHERE id=1", (max(0.0, xfree), max(0.0, cash)))
+
+            db.execute("""UPDATE paper_trades
+                SET status='CLOSED', exit_price=?, pnl=?, closed_at=?, close_reason=?,
+                    quantity_rebought=?, quantity_not_rebought=?, cash_used_to_close=?
+                WHERE id=?""",
+                (exit_price, pnl, int(time.time()), reason, quantity_rebought,
+                 quantity_not_rebought, cash_used, t['id']))
+            closed.append({'id': t['id'], 'side': side, 'exit': exit_price, 'pnl': pnl,
+                           'reason': reason, 'quantity_sold': qty if side == 'SELL' else 0.0,
+                           'quantity_rebought': quantity_rebought,
+                           'quantity_not_rebought': quantity_not_rebought,
+                           'cash_used_to_close': cash_used})
+        # Saldos nunca podem ficar negativos; toda movimentação foi limitada acima.
+        if xfree < -1e-9 or cash < -1e-8:
+            db.rollback()
+            raise RuntimeError("Invariante da carteira PAPER violada: saldo negativo.")
+        db.execute("UPDATE paper_portfolio SET xhype_free=?, cash_free=? WHERE id=1",
+                   (max(0.0, xfree), max(0.0, cash)))
         db.commit()
     return closed
-
 
 
 
