@@ -4,7 +4,7 @@ from statistics import mean
 from zoneinfo import ZoneInfo
 from .config import settings
 from .market import get_candles, get_wallet_token_balance
-from .strategy import analyze
+from .strategy import evaluate
 from .storage import (has_signal, open_positions, add_signal, close_position,
     get_daily_report, daily_report_already_sent, mark_daily_report_sent,
     get_trade_counts, hourly_report_already_sent, mark_hourly_report_sent)
@@ -54,6 +54,7 @@ def send_hourly_report_if_due():
     counts = get_trade_counts(now)
     today_closed = get_daily_report(now.date().isoformat())
     signal = snap['signal']
+    diag = snap['diagnostics']
     signal_text = f"{signal['kind']} detectado; entrada teórica ${signal['entry']:.8f}, stop ${signal['stop']:.8f}, alvo ${signal['target']:.8f}." if signal else 'Nenhum novo sinal confirmado no último ciclo.'
     lines = [
         f"🕐 ACOMPANHAMENTO HORÁRIO — {now.strftime('%d/%m/%Y %H:%M')} (Brasília)",
@@ -61,7 +62,15 @@ def send_hourly_report_if_due():
         f"Preço de referência: ${price:.8f}",
         f"Patrimônio-base xHYPE: ${snap['equity']:.2f} ({snap['balance']:.8f} xHYPE)",
         f"Tendência técnica: {snap['trend']}",
-        f"Estudo do sinal: {signal_text}", '',
+        f"Estudo do sinal: {signal_text}",
+        f"RSI(14): {diag.get('rsi'):.1f}" if diag.get('rsi') is not None else 'RSI(14): indisponível',
+        f"ATR: ${diag.get('atr', 0):.8f} ({diag.get('atr_pct', 0):.2f}% do preço) | SMA20/SMA50: {diag.get('sma_gap_pct', 0):.3f}%",
+        f"Volume atual/média: {diag.get('volume_ratio'):.2f}x" if diag.get('volume_ratio') is not None else 'Volume atual/média: indisponível',
+        'Condições dos gatilhos:',
+        *[f"• {'OK' if ok else 'PENDENTE'} — {name}" for name, ok in diag.get('checks', {}).items()],
+        *([f"⚠️ {w}" for w in diag.get('warnings', [])]),
+        *([f"Motivo sem entrada: {r}" for r in diag.get('reasons', [])[:3]] if not signal else []),
+        '',
         f"Posições abertas: {len(positions)}/{settings.max_positions}",
     ]
     if positions:
@@ -103,7 +112,7 @@ def cycle():
     positions = _xhype_positions()
     committed = sum(float(p['entry']) * float(p['quantity']) for p in positions)
     available = max(0.0, equity - committed)
-    signal = analyze('xHYPE', candles, equity, available)
+    signal, diagnostics = evaluate('xHYPE', candles, equity, available)
     counts = get_trade_counts()
     if signal and not has_signal('xHYPE', signal['candle_time']):
         if counts['daily'] >= settings.daily_trade_limit or counts['weekly'] >= settings.weekly_trade_limit:
@@ -115,7 +124,7 @@ def cycle():
         else:
             row_id = add_signal(signal)
             send(f"🧪 NOVO SINAL PAPER #{row_id} — xHYPE\nEstratégia: {signal['kind']}\nPatrimônio-base: ${equity:.2f}\nEntrada: ${signal['entry']:.8f}\nStop: ${signal['stop']:.8f}\nAlvo: ${signal['target']:.8f}\nPosição: ${signal['notional']:.2f}\nRisco: ${signal['risk']:.2f} ({settings.risk_pct:.1%})\nR:R: {signal['rr']:.2f}:1\nNenhuma ordem real enviada.")
-    latest_snapshot = {'price': price, 'balance': balance, 'equity': equity, 'trend': _trend(candles), 'signal': signal}
+    latest_snapshot = {'price': price, 'balance': balance, 'equity': equity, 'trend': _trend(candles), 'signal': signal, 'diagnostics': diagnostics}
     send_hourly_report_if_due()
     send_daily_report_if_due()
     logging.info('Ciclo xHYPE concluído.')
