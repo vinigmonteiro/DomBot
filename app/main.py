@@ -135,7 +135,7 @@ def send_hourly_report_if_due():
         *([f"⚠️ {w}" for w in diag.get('warnings', [])]),
         *([f"Motivo sem entrada: {r}" for r in diag.get('reasons', [])[:3]] if not signal else []),
         '',
-        f"Posições abertas: {len(positions)}/{settings.max_positions}",
+        f"Posições abertas xHYPE: {len(positions)}/{settings.max_positions}",
     ]
     hctx = snap.get('hyperliquid', {"available": False, "reason": "Sem dados HYPE."})
     if hctx.get("available"):
@@ -169,7 +169,8 @@ def send_daily_report_if_due():
     stats = get_daily_report(date)
     total, wins, losses, pnl = stats['total_closed'], stats['wins'], stats['losses'], stats['realized_pnl']
     win_rate = wins / total * 100 if total else 0.0
-    send(f"📊 RELATÓRIO DIÁRIO — {now.strftime('%d/%m/%Y')}\nDomBot | xHYPE | Simulação\n\nOperações encerradas: {total}\nPositivas: {wins} | Negativas: {losses}\nTaxa de acerto: {win_rate:.1f}%\nResultado realizado: {_pnl_label(pnl)}\nPosições abertas: {stats['open_positions']}\n\nLimite de entradas: 5/dia e 25/semana.\nSomente simulação; nenhuma transação real enviada.")
+    open_xhype = len(_xhype_positions())
+    send(f"📊 RELATÓRIO DIÁRIO — {now.strftime('%d/%m/%Y')}\nDomBot | xHYPE | Simulação\n\nOperações encerradas: {total}\nPositivas: {wins} | Negativas: {losses}\nTaxa de acerto: {win_rate:.1f}%\nResultado realizado: {_pnl_label(pnl)}\nPosições abertas xHYPE: {open_xhype}/{settings.max_positions}\n\nLimite de entradas: {settings.daily_trade_limit}/dia e {settings.weekly_trade_limit}/semana.\nLimite de posições simultâneas: {settings.max_positions} xHYPE.\nSomente simulação; nenhuma transação real enviada.")
     mark_daily_report_sent(date)
 
 def cycle():
