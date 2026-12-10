@@ -6,6 +6,8 @@ lido em modo somente leitura; reinícios não redefinem o saldo simulado.
 """
 import sqlite3
 import time
+from datetime import datetime, time as datetime_time, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from .config import settings
 
@@ -164,6 +166,27 @@ def close_triggered(candle):
         db.execute("UPDATE paper_portfolio SET xhype_free=?, cash_free=? WHERE id=1", (max(0.0, xfree), max(0.0, cash)))
         db.commit()
     return closed
+
+
+
+def realized_losses_since(period):
+    """Soma perdas realizadas no dia/semana corrente, no fuso de São Paulo."""
+    now = datetime.now(ZoneInfo("America/Sao_Paulo"))
+    if period == "day":
+        start = datetime.combine(now.date(), datetime_time.min, tzinfo=now.tzinfo)
+    elif period == "week":
+        monday = now.date() - timedelta(days=now.weekday())
+        start = datetime.combine(monday, datetime_time.min, tzinfo=now.tzinfo)
+    else:
+        raise ValueError("Período deve ser 'day' ou 'week'.")
+    cutoff = int(start.timestamp())
+    with _db() as db:
+        row = db.execute(
+            """SELECT COALESCE(SUM(CASE WHEN pnl < 0 THEN -pnl ELSE 0 END), 0)
+               FROM paper_trades WHERE status='CLOSED' AND closed_at >= ?""",
+            (cutoff,),
+        ).fetchone()
+    return float(row[0] or 0.0)
 
 
 def performance(price):

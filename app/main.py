@@ -8,7 +8,8 @@ from .strategy import evaluate, evaluate_sell
 from .storage import (daily_report_already_sent, mark_daily_report_sent,
     hourly_report_already_sent, mark_hourly_report_sent)
 from .paper_portfolio import (initialize as initialize_portfolio, snapshot as portfolio_snapshot,
-    open_trades, counts_since, has_trade, open_trade, close_triggered, performance)
+    open_trades, counts_since, has_trade, open_trade, close_triggered, performance,
+    realized_losses_since)
 
 from .telegram import send
 from .analytics_history import record_context, get_context_summary
@@ -258,7 +259,17 @@ def cycle():
         send('ℹ️ Novo sinal aguardando: há operação aberta no sentido oposto; o DomBot evita misturar posições compradas e vendas em aberto.')
         action_signal = None
     if action_signal and not has_trade(action_signal['side'], action_signal['candle_time']):
-        if counts_day >= settings.daily_trade_limit or counts_week >= settings.weekly_trade_limit:
+        daily_loss = realized_losses_since('day')
+        weekly_loss = realized_losses_since('week')
+        daily_loss_cap = equity * settings.daily_loss_limit_pct
+        weekly_loss_cap = equity * settings.weekly_loss_limit_pct
+        if settings.daily_loss_limit_pct > 0 and daily_loss >= daily_loss_cap:
+            send(f"⛔ Sinal {action_signal['side']} ignorado: limite de perda diária atingido (US${daily_loss:.2f}/US${daily_loss_cap:.2f}, {settings.daily_loss_limit_pct:.1%} do patrimônio).")
+            action_signal = None
+        elif settings.weekly_loss_limit_pct > 0 and weekly_loss >= weekly_loss_cap:
+            send(f"⛔ Sinal {action_signal['side']} ignorado: limite de perda semanal atingido (US${weekly_loss:.2f}/US${weekly_loss_cap:.2f}, {settings.weekly_loss_limit_pct:.1%} do patrimônio).")
+            action_signal = None
+        elif counts_day >= settings.daily_trade_limit or counts_week >= settings.weekly_trade_limit:
             send(f"⛔ Sinal {action_signal['side']} ignorado: limite diário/semanal atingido ({counts_day}/{settings.daily_trade_limit}; {counts_week}/{settings.weekly_trade_limit}).")
         elif open_count >= settings.max_positions:
             send(f"ℹ️ Sinal {action_signal['side']} ignorado: limite de {settings.max_positions} operações abertas atingido.")
