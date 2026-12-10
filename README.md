@@ -1,91 +1,39 @@
-# Solana Trading Agent — Paper Trading
+[README-HYPE.md](https://github.com/user-attachments/files/36165106/README-HYPE.md)
+# DomBot — análise conjunta xHYPE + HYPE
 
-Primeira versão de monitoramento e simulação. **Não executa swaps, não assina transações e não movimenta fundos.**
+Esta atualização acrescenta o HYPE da Hyperliquid como contexto informativo para a estratégia paper de xHYPE.
 
-## O que faz
-- Consulta candles de 15 minutos da Birdeye para SOL e xHYPE.
-- Procura sinais comprados de rompimento e pullback.
-- Calcula stop por ATR, alvo com R:R mínimo de 2:1 e tamanho limitado pelo risco normal (US$ 10) e ordem máxima (US$ 250).
-- Mantém posições fictícias em SQLite e simula stop/alvo.
-- Envia alertas pelo Telegram.
-- Rejeita iniciar se `MODE` não for `paper`.
+## Arquivos
+Substitua somente estes quatro arquivos na pasta `app/` do repositório:
+- `app/config.py`
+- `app/main.py`
+- `app/market.py`
+- `app/strategy.py`
 
-## Importante antes de iniciar
-1. Você precisa de uma chave de API da Birdeye.
-2. Você precisa confirmar o **mint SPL correto do xHYPE**. O ticker não é identificador único. Não cole endereço de pool no campo `XHYPE_MINT`.
-3. O monitoramento usa dados de candles da Birdeye. Verifique plano, créditos e cobertura do token na sua conta.
-4. As perdas diária/semanal são limites de resultados realizados simulados; não representam garantia de perda máxima em mercado real.
-5. Esta estratégia é um protótipo técnico, não foi validada por backtest e não deve ser tratada como recomendação de investimento.
+O `strategy.py` foi mantido sem alteração funcional: os gatilhos de entrada de xHYPE continuam iguais.
 
-## Rodar localmente (opcional)
-Requer Python 3.11+.
+## O que foi acrescentado
+- Consulta pública de candles de 15 minutos do perp HYPE na API `/info` da Hyperliquid.
+- Tendência do HYPE por SMA20/SMA50.
+- Variação do HYPE na última hora.
+- Correlação de Pearson entre retornos de xHYPE e HYPE, usando até 50 pares de candles fechadas com timestamps coincidentes.
+- Estado conjunto: ALINHADOS, DIVERGÊNCIA ou SEM CONFIRMAÇÃO.
+- Inclusão dessas informações no relatório horário do Telegram.
 
-```bash
-python -m venv .venv
-# Windows PowerShell:
-.venv\\Scripts\\Activate.ps1
-# macOS/Linux:
-source .venv/bin/activate
+## Segurança e comportamento
+- HYPE é somente referência de mercado; o bot não abre posições em HYPE.
+- Entradas, stops, alvos, dimensionamento, carteira e P&L continuam exclusivamente em xHYPE.
+- A análise do HYPE é informativa e NÃO bloqueia nem libera sinais automaticamente.
+- Se a API da Hyperliquid falhar, o ciclo de xHYPE continua normalmente e o relatório informa que HYPE está indisponível.
+- Não altere nem apague `data/trading.db`, o disco persistente do Render ou os arquivos `storage.py` e `telegram.py`.
+- Não é necessário adicionar chave de API da Hyperliquid. A consulta é pública.
+- Mantenha `MODE=paper`.
 
-pip install -r requirements.txt
-cp .env.example .env
-```
+## Deploy
+1. Baixe e extraia o ZIP.
+2. Copie os quatro arquivos listados acima para `app/` no GitHub, substituindo os existentes.
+3. Faça commit na branch `main`.
+4. Aguarde o deploy automático do Render.
+5. Confira os logs: deverá aparecer `HYPE Hyperliquid: ... candles recebidos.`
 
-Edite `.env` e preencha `BIRDEYE_API_KEY`, `XHYPE_MINT`, `TELEGRAM_BOT_TOKEN` e `TELEGRAM_CHAT_ID`.
-No PowerShell, carregue variáveis do `.env` manualmente ou use `docker compose`/um gerenciador de variáveis. O programa não lê `.env` automaticamente para evitar dependência extra.
-
-```bash
-$env:MODE="paper"
-$env:BIRDEYE_API_KEY="SUA_CHAVE"
-$env:XHYPE_MINT="MINT_CONFIRMADO"
-$env:TELEGRAM_BOT_TOKEN="TOKEN_DO_BOT"
-$env:TELEGRAM_CHAT_ID="SEU_CHAT_ID"
-python -m app.main
-```
-
-## Telegram
-1. No Telegram, abra `@BotFather`, envie `/newbot` e siga as instruções.
-2. Guarde o token em segredo.
-3. Abra o bot que você criou e envie `/start`.
-4. Para descobrir seu chat ID, abra no navegador:
-   `https://api.telegram.org/botSEU_TOKEN/getUpdates`
-   Localize `message.chat.id` na mensagem enviada. Não compartilhe a URL/token.
-5. Cadastre o token e o chat ID como variáveis secretas no Render.
-
-## Implantar 24/7 no Render
-1. Crie um repositório privado no GitHub e envie o conteúdo desta pasta.
-2. Crie uma conta em https://render.com/.
-3. No painel do Render, escolha **New + → Blueprint** e conecte o repositório.
-4. O Render detectará `render.yaml` e criará um Background Worker Docker com disco persistente.
-5. Na tela de configuração, preencha os valores secretos:
-   - `BIRDEYE_API_KEY`
-   - `XHYPE_MINT`
-   - `TELEGRAM_BOT_TOKEN`
-   - `TELEGRAM_CHAT_ID`
-6. Confirme que `MODE=paper` e `POLL_MINUTES=15`.
-7. Faça o deploy e acompanhe **Logs**. Você deverá receber a mensagem de inicialização no Telegram.
-
-Render Background Workers executam continuamente sem receber tráfego HTTP. O disco persistente preserva o banco SQLite entre reinicializações. Confira custos e limites do plano escolhido antes de ativar.
-
-## Checklist de validação
-- [ ] Mensagem de inicialização chegou no Telegram.
-- [ ] Logs mostram ciclo concluído a cada 15 minutos.
-- [ ] SOL está sendo consultado sem erro.
-- [ ] Mint xHYPE foi confirmado e seus candles estão disponíveis.
-- [ ] Alertas aparecem quando a estratégia identifica sinal.
-- [ ] O banco `data/trading.db` persiste após reiniciar o worker.
-- [ ] O modo permanece `paper`.
-
-## Limitações conhecidas desta versão
-- Somente sinais comprados; não abre posições vendidas.
-- Sem interface web ou comandos Telegram.
-- Sem execução real, integração Phantom, carteira, assinatura ou swap.
-- O tratamento de candle em que stop e alvo são tocados assume stop primeiro.
-- O filtro de volume é ignorado quando o provedor retorna volume zero.
-- A lógica é uma versão inicial para teste; precisa de backtest, teste em tempo real e revisão antes de qualquer uso com dinheiro.
-
-## Links oficiais
-- Jupiter Developer Platform: https://developers.jup.ag/
-- Birdeye Data API: https://docs.birdeye.so/
-- Telegram Bot API: https://core.telegram.org/bots/api
-- Render Background Workers: https://render.com/docs/background-workers
+A correlação só será exibida quando houver pelo menos 10 pares válidos de candles sincronizados. A estimativa usa retornos de candles fechadas, não preços brutos.
