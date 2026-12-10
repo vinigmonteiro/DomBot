@@ -1,191 +1,144 @@
-import logging
-import time
+import logging, time
 from datetime import datetime
+from statistics import mean
 from zoneinfo import ZoneInfo
-
 from .config import settings
 from .market import get_candles, get_wallet_token_balance
 from .strategy import analyze
-from .storage import (
-    has_signal,
-    open_positions,
-    add_signal,
-    close_position,
-    realized_loss_since,
-    get_daily_report,
-    daily_report_already_sent,
-    mark_daily_report_sent,
-)
+from .storage import (has_signal, open_positions, add_signal, close_position,
+    get_daily_report, daily_report_already_sent, mark_daily_report_sent,
+    get_trade_counts, hourly_report_already_sent, mark_hourly_report_sent)
 from .telegram import send
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 SAO_PAULO = ZoneInfo("America/Sao_Paulo")
-
+latest_snapshot = None
 
 def _xhype_positions():
-    return [p for p in open_positions() if p["symbol"] == "xHYPE"]
+    return [p for p in open_positions() if p['symbol'] == 'xHYPE']
 
+def _pnl_label(value):
+    return f"+US${value:.2f}" if value > 0 else (f"-US${abs(value):.2f}" if value < 0 else "US$0.00")
 
 def manage_paper_positions(market_data):
-    """Gerencia somente posições simuladas de xHYPE."""
-    candles = market_data.get("xHYPE")
-    if not candles or len(candles) < 2:
-        return
-
-    # Mesma regra da estratégia: candle concluída, não a candle em formação.
+    candles = market_data.get('xHYPE')
+    if not candles or len(candles) < 2: return
     last = candles[-2]
     for pos in _xhype_positions():
-        exit_price = None
-        # Premissa conservadora se stop e alvo ocorrerem na mesma candle.
-        if last["low"] <= pos["stop"]:
-            exit_price = pos["stop"]
-        elif last["high"] >= pos["target"]:
-            exit_price = pos["target"]
-
+        exit_price = pos['stop'] if last['low'] <= pos['stop'] else (pos['target'] if last['high'] >= pos['target'] else None)
         if exit_price is not None:
-            pnl = (exit_price - pos["entry"]) * pos["quantity"]
-            close_position(pos["id"], exit_price, pnl)
-            send(
-                f"📕 PAPER TRADE ENCERRADO #{pos['id']} — xHYPE\n"
-                f"Saída: ${exit_price:.8f}\n"
-                f"Resultado simulado: ${pnl:.2f}"
-            )
+            pnl = (exit_price - pos['entry']) * pos['quantity']
+            close_position(pos['id'], exit_price, pnl)
+            send(f"📕 PAPER TRADE ENCERRADO #{pos['id']} — xHYPE\nSaída: ${exit_price:.8f}\nResultado simulado: {_pnl_label(pnl)}")
 
+def _trend(candles):
+    data = candles[:-1]
+    if len(data) < 50: return 'Histórico insuficiente para classificar tendência'
+    closes = [c['close'] for c in data]
+    sma20, sma50 = mean(closes[-20:]), mean(closes[-50:])
+    if closes[-1] > sma20 > sma50: label = 'ALTA'
+    elif closes[-1] < sma20 < sma50: label = 'BAIXA'
+    else: label = 'LATERAL / MISTA'
+    return f"{label} | SMA20 ${sma20:.8f} | SMA50 ${sma50:.8f}"
+
+def send_hourly_report_if_due():
+    global latest_snapshot
+    now = datetime.now(SAO_PAULO)
+    if now.minute < 0: return
+    report_hour = now.strftime('%Y-%m-%d %H')
+    if hourly_report_already_sent(report_hour) or not latest_snapshot: return
+    snap = latest_snapshot
+    positions = _xhype_positions()
+    price = snap['price']
+    floating = sum((price - float(p['entry'])) * float(p['quantity']) for p in positions)
+    counts = get_trade_counts(now)
+    today_closed = get_daily_report(now.date().isoformat())
+    signal = snap['signal']
+    signal_text = f"{signal['kind']} detectado; entrada teórica ${signal['entry']:.8f}, stop ${signal['stop']:.8f}, alvo ${signal['target']:.8f}." if signal else 'Nenhum novo sinal confirmado no último ciclo.'
+    lines = [
+        f"🕐 ACOMPANHAMENTO HORÁRIO — {now.strftime('%d/%m/%Y %H:%M')} (Brasília)",
+        'DomBot | xHYPE | Modo paper', '',
+        f"Preço de referência: ${price:.8f}",
+        f"Patrimônio-base xHYPE: ${snap['equity']:.2f} ({snap['balance']:.8f} xHYPE)",
+        f"Tendência técnica: {snap['trend']}",
+        f"Estudo do sinal: {signal_text}", '',
+        f"Posições abertas: {len(positions)}/{settings.max_positions}",
+    ]
+    if positions:
+        for p in positions:
+            upnl = (price - float(p['entry'])) * float(p['quantity'])
+            lines.append(f"• #{p['id']} entrada ${p['entry']:.8f} | agora ${price:.8f} | stop ${p['stop']:.8f} | alvo ${p['target']:.8f} | P&L aberto {_pnl_label(upnl)}")
+    else: lines.append('Nenhuma posição aberta no momento.')
+    lines += ['', f"P&L não realizado total: {_pnl_label(floating)}",
+        f"Operações iniciadas hoje: {counts['daily']}/{settings.daily_trade_limit}",
+        f"Operações iniciadas nesta semana: {counts['weekly']}/{settings.weekly_trade_limit}",
+        f"Operações encerradas hoje: {today_closed['total_closed']} | resultado realizado: {_pnl_label(today_closed['realized_pnl'])}",
+        '', 'Análise informativa da simulação. Nenhuma transação real foi enviada.']
+    send('\n'.join(lines))
+    mark_hourly_report_sent(report_hour)
+    logging.info('Relatório horário %s enviado ao Telegram.', report_hour)
 
 def send_daily_report_if_due():
     now = datetime.now(SAO_PAULO)
-    if now.hour < 21:
-        return
-    report_date = now.date().isoformat()
-    if daily_report_already_sent(report_date):
-        return
-
-    stats = get_daily_report(report_date)
-    total = stats["total_closed"]
-    wins = stats["wins"]
-    losses = stats["losses"]
-    win_rate = (wins / total * 100) if total else 0.0
-    pnl = stats["realized_pnl"]
-    pnl_label = f"+US${pnl:.2f}" if pnl > 0 else (
-        f"-US${abs(pnl):.2f}" if pnl < 0 else "US$0.00"
-    )
-    message = (
-        f"📊 RELATÓRIO DIÁRIO — {now.strftime('%d/%m/%Y')}\n"
-        "DomBot | xHYPE | Simulação\n\n"
-        f"Operações encerradas: {total}\n"
-        f"Operações positivas: {wins}\n"
-        f"Operações negativas: {losses}\n"
-        f"Taxa de acerto: {win_rate:.1f}%\n"
-        f"Resultado realizado: {pnl_label}\n"
-        f"Posições abertas: {stats['open_positions']}\n\n"
-        "Resultado exclusivamente simulado. Nenhuma transação real foi enviada."
-    )
-    send(message)
-    mark_daily_report_sent(report_date)
-    logging.info("Relatório diário de %s enviado ao Telegram.", report_date)
-
+    if now.hour < 21: return
+    date = now.date().isoformat()
+    if daily_report_already_sent(date): return
+    stats = get_daily_report(date)
+    total, wins, losses, pnl = stats['total_closed'], stats['wins'], stats['losses'], stats['realized_pnl']
+    win_rate = wins / total * 100 if total else 0.0
+    send(f"📊 RELATÓRIO DIÁRIO — {now.strftime('%d/%m/%Y')}\nDomBot | xHYPE | Simulação\n\nOperações encerradas: {total}\nPositivas: {wins} | Negativas: {losses}\nTaxa de acerto: {win_rate:.1f}%\nResultado realizado: {_pnl_label(pnl)}\nPosições abertas: {stats['open_positions']}\n\nLimite de entradas: 5/dia e 25/semana.\nSomente simulação; nenhuma transação real enviada.")
+    mark_daily_report_sent(date)
 
 def cycle():
-    logging.info("Iniciando ciclo paper exclusivo de xHYPE.")
-    market_data = {}
-    for symbol, mint in settings.watchlist.items():
-        candles = get_candles(symbol, mint)
-        market_data[symbol] = candles
-        logging.info("%s: %s candles recebidos.", symbol, len(candles))
-
-    # Consulta de leitura à blockchain; não há assinatura nem envio de ordens.
-    token_balance = get_wallet_token_balance()
-    # Usa o fechamento da última candle completa para valorar o saldo xHYPE.
-    completed_price = market_data["xHYPE"][-2]["close"]
-    equity_usd = token_balance * completed_price
-    logging.info(
-        "Saldo xHYPE: %.8f | preço ref.: $%.8f | patrimônio-base: $%.2f",
-        token_balance, completed_price, equity_usd,
-    )
-
+    global latest_snapshot
+    logging.info('Iniciando ciclo paper exclusivo de xHYPE.')
+    candles = get_candles('xHYPE', settings.xhype_mint)
+    logging.info('xHYPE: %s candles recebidos.', len(candles))
+    balance = get_wallet_token_balance()
+    price = candles[-2]['close']
+    equity = balance * price
+    logging.info('Saldo xHYPE: %.8f | preço ref.: $%.8f | patrimônio-base: $%.2f', balance, price, equity)
+    market_data = {'xHYPE': candles}
     manage_paper_positions(market_data)
-
     positions = _xhype_positions()
-    committed_notional = sum(float(p["entry"]) * float(p["quantity"]) for p in positions)
-    available_notional = max(0.0, equity_usd - committed_notional)
-
-    signal = analyze("xHYPE", market_data["xHYPE"], equity_usd, available_notional)
-    if signal and not has_signal("xHYPE", signal["candle_time"]):
-        daily_limit = equity_usd * settings.daily_loss_pct
-        weekly_limit = equity_usd * settings.weekly_loss_pct
-        daily_loss = realized_loss_since("day")
-        weekly_loss = realized_loss_since("week")
-
-        if daily_loss >= daily_limit or weekly_loss >= weekly_limit:
-            send(
-                "⛔ Sinal xHYPE bloqueado: limite percentual de perda "
-                f"atingido (dia ${daily_loss:.2f}/${daily_limit:.2f}; "
-                f"semana ${weekly_loss:.2f}/${weekly_limit:.2f})."
-            )
+    committed = sum(float(p['entry']) * float(p['quantity']) for p in positions)
+    available = max(0.0, equity - committed)
+    signal = analyze('xHYPE', candles, equity, available)
+    counts = get_trade_counts()
+    if signal and not has_signal('xHYPE', signal['candle_time']):
+        if counts['daily'] >= settings.daily_trade_limit or counts['weekly'] >= settings.weekly_trade_limit:
+            send(f"⛔ Nova entrada bloqueada pelo limite de operações: hoje {counts['daily']}/{settings.daily_trade_limit}; semana {counts['weekly']}/{settings.weekly_trade_limit}.")
         elif len(positions) >= settings.max_positions:
-            send("ℹ️ Sinal xHYPE ignorado: limite de posições simultâneas atingido.")
-        elif available_notional <= 0:
-            send("ℹ️ Sinal xHYPE ignorado: saldo-base já comprometido nas posições paper.")
+            send('ℹ️ Sinal ignorado: limite de posições simultâneas atingido.')
+        elif available <= 0:
+            send('ℹ️ Sinal ignorado: patrimônio xHYPE já comprometido nas posições paper.')
         else:
             row_id = add_signal(signal)
-            send(
-                f"🧪 NOVO SINAL PAPER #{row_id} — xHYPE\n"
-                f"Estratégia: {signal['kind']}\n"
-                f"Saldo real xHYPE: {token_balance:.8f}\n"
-                f"Patrimônio-base: ${equity_usd:.2f}\n"
-                f"Entrada: ${signal['entry']:.8f}\n"
-                f"Stop: ${signal['stop']:.8f}\n"
-                f"Alvo: ${signal['target']:.8f}\n"
-                f"Posição simulada: ${signal['notional']:.2f}\n"
-                f"Risco estimado: ${signal['risk']:.2f} "
-                f"({settings.risk_pct:.1%} máx. do patrimônio)\n"
-                f"R:R: {signal['rr']:.2f}:1\n"
-                f"Motivo: {signal['reason']}\n"
-                "Carteira consultada somente para leitura. Nenhuma ordem real enviada."
-            )
-
+            send(f"🧪 NOVO SINAL PAPER #{row_id} — xHYPE\nEstratégia: {signal['kind']}\nPatrimônio-base: ${equity:.2f}\nEntrada: ${signal['entry']:.8f}\nStop: ${signal['stop']:.8f}\nAlvo: ${signal['target']:.8f}\nPosição: ${signal['notional']:.2f}\nRisco: ${signal['risk']:.2f} ({settings.risk_pct:.1%})\nR:R: {signal['rr']:.2f}:1\nNenhuma ordem real enviada.")
+    latest_snapshot = {'price': price, 'balance': balance, 'equity': equity, 'trend': _trend(candles), 'signal': signal}
+    send_hourly_report_if_due()
     send_daily_report_if_due()
-    logging.info("Ciclo xHYPE concluído.")
-
+    logging.info('Ciclo xHYPE concluído.')
 
 def main():
-    if settings.mode != "paper":
-        raise SystemExit("Projeto exclusivamente paper: MODE deve permanecer paper.")
-    if not settings.birdeye_api_key:
-        raise SystemExit("Configure BIRDEYE_API_KEY antes de iniciar.")
-    if not settings.xhype_mint or not settings.wallet_address:
-        raise SystemExit("Configure XHYPE_MINT e WALLET_ADDRESS.")
-
-    send(
-        "🟢 DomBot iniciado em MODO PAPER — somente xHYPE.\n"
-        "Saldo xHYPE da carteira consultado apenas para leitura.\n"
-        "Nenhuma transação real será assinada ou enviada."
-    )
-
-    next_cycle_at = time.monotonic()
+    if settings.mode != 'paper': raise SystemExit('Projeto exclusivamente paper: MODE deve permanecer paper.')
+    if not settings.birdeye_api_key: raise SystemExit('Configure BIRDEYE_API_KEY antes de iniciar.')
+    if not settings.xhype_mint or not settings.wallet_address: raise SystemExit('Configure XHYPE_MINT e WALLET_ADDRESS.')
+    send('🟢 DomBot iniciado em MODO PAPER — somente xHYPE.\nSaldo xHYPE consultado apenas para leitura. Nenhuma transação real será enviada.')
+    next_cycle = time.monotonic()
     while True:
-        try:
-            send_daily_report_if_due()
-        except Exception:
-            logging.exception("Falha ao verificar relatório diário.")
-
-        now_mono = time.monotonic()
-        if now_mono >= next_cycle_at:
-            try:
-                cycle()
+        now = time.monotonic()
+        if now >= next_cycle:
+            try: cycle()
             except Exception as exc:
-                logging.exception("Falha no ciclo paper.")
-                # Falha fechada: não abre posição se saldo/dados não forem lidos.
-                try:
-                    send(f"⚠️ Ciclo xHYPE interrompido; nenhuma nova posição aberta. Erro: {type(exc).__name__}")
-                except Exception:
-                    logging.exception("Falha ao notificar erro no Telegram.")
-            next_cycle_at = time.monotonic() + settings.poll_minutes * 60
+                logging.exception('Falha no ciclo paper.')
+                try: send(f'⚠️ Ciclo interrompido; nenhuma nova posição aberta. Erro: {type(exc).__name__}')
+                except Exception: logging.exception('Falha ao notificar erro.')
+            next_cycle = time.monotonic() + settings.poll_minutes * 60
+        try:
+            send_hourly_report_if_due()
+            send_daily_report_if_due()
+        except Exception: logging.exception('Falha ao enviar relatório periódico.')
         time.sleep(30)
 
-
-if __name__ == "__main__":
-    main()
+if __name__ == '__main__': main()
