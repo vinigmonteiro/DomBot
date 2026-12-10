@@ -51,25 +51,88 @@ def _pearson(xs, ys):
     return sum(a * b for a, b in zip(dx, dy)) / denom if denom else None
 
 
-def _hyperliquid_context(xhype_candles, hype_candles):
-    """Compara retornos de candles fechadas com timestamps coincidentes."""
-    if not hype_candles or len(hype_candles) < 50:
-        return {"available": False, "reason": "Histórico HYPE insuficiente."}
-    xdata, hdata = xhype_candles[:-1], hype_candles[:-1]
-    xmap = {c["time"]: c for c in xdata}
-    hmap = {c["time"]: c for c in hdata}
+
+def _window_returns(xmap, hmap, interval_count):
+    """Retornos xHYPE/HYPE para janelas alinhadas de N candles de 15m."""
+    step = 15 * 60
     common = sorted(set(xmap) & set(hmap))
-    paired_x, paired_h = [], []
-    for previous, current in zip(common, common[1:]):
-        if current - previous != 15 * 60:
+    rx, rh, end_times = [], [], []
+    for current in common:
+        previous = current - interval_count * step
+        if previous not in xmap or previous not in hmap:
+            continue
+        # Exige todos os timestamps intermediários para evitar saltos/gaps.
+        if any((current - k * step) not in xmap or
+               (current - k * step) not in hmap
+               for k in range(interval_count + 1)):
             continue
         xp, xc = xmap[previous]["close"], xmap[current]["close"]
         hp, hc = hmap[previous]["close"], hmap[current]["close"]
         if min(xp, xc, hp, hc) <= 0:
             continue
-        paired_x.append((xc / xp) - 1)
-        paired_h.append((hc / hp) - 1)
-    corr = _pearson(paired_x[-50:], paired_h[-50:])
+        rx.append(xc / xp - 1.0)
+        rh.append(hc / hp - 1.0)
+        end_times.append(current)
+    return rx, rh, end_times
+
+
+def _correlation_beta(rx, rh, minimum=10):
+    if len(rx) != len(rh) or len(rx) < minimum:
+        return None, None, len(rx)
+    mx, mh = mean(rx), mean(rh)
+    dx = [v - mx for v in rx]
+    dh = [v - mh for v in rh]
+    var_h = sum(v * v for v in dh)
+    denom = (sum(v * v for v in dx) * var_h) ** 0.5
+    corr = sum(a * b for a, b in zip(dx, dh)) / denom if denom else None
+    beta = sum(a * b for a, b in zip(dx, dh)) / var_h if var_h else None
+    return corr, beta, len(rx)
+
+
+def _lag_analysis(xmap, hmap, max_lag=4):
+    """Testa se HYPE antecede xHYPE (lag positivo) ou o inverso."""
+    rx, rh, tx = _window_returns(xmap, hmap, 1)
+    x_by_time = dict(zip(tx, rx))
+    h_by_time = dict(zip(tx, rh))
+    candidates = []
+    step = 15 * 60
+    for lag in range(-max_lag, max_lag + 1):
+        xs, hs = [], []
+        for t, hype_return in h_by_time.items():
+            x_time = t + lag * step
+            if x_time in x_by_time:
+                xs.append(x_by_time[x_time])
+                hs.append(hype_return)
+        corr, _, n = _correlation_beta(xs, hs, minimum=20)
+        if corr is not None:
+            candidates.append((abs(corr), corr, lag, n))
+    if not candidates:
+        return {"correlation": None, "lag_candles": None, "samples": 0}
+    _, corr, lag, n = max(candidates, key=lambda item: item[0])
+    return {"correlation": corr, "lag_candles": lag, "samples": n}
+
+
+def _hyperliquid_context(xhype_candles, hype_candles):
+    """Analisa correlação, sensibilidade e defasagem em candles fechados."""
+    if not hype_candles or len(hype_candles) < 50:
+        return {"available": False, "reason": "Histórico HYPE insuficiente."}
+
+    # Exclui candle mais recente, que pode ainda estar em formação.
+    xdata, hdata = xhype_candles[:-1], hype_candles[:-1]
+    xmap = {c["time"]: c for c in xdata}
+    hmap = {c["time"]: c for c in hdata}
+    if len(xmap) < 50 or len(hmap) < 50:
+        return {"available": False, "reason": "Histórico fechado insuficiente."}
+
+    metrics = {}
+    for label, intervals in (("15m", 1), ("1h", 4), ("4h", 16)):
+        rx, rh, _ = _window_returns(xmap, hmap, intervals)
+        corr, beta, samples = _correlation_beta(rx[-100:], rh[-100:])
+        metrics[label] = {
+            "correlation": corr, "beta": beta, "samples": min(samples, 100)
+        }
+
+    lag = _lag_analysis(xmap, hmap)
     closes = [c["close"] for c in hdata]
     if len(closes) < 50:
         return {"available": False, "reason": "Histórico HYPE insuficiente."}
@@ -81,6 +144,7 @@ def _hyperliquid_context(xhype_candles, hype_candles):
         bias = "BAIXA"
     else:
         bias = "LATERAL / MISTA"
+
     xlast = xdata[-1]
     xcloses = [c["close"] for c in xdata]
     xsma20, xsma50 = mean(xcloses[-20:]), mean(xcloses[-50:])
@@ -90,17 +154,23 @@ def _hyperliquid_context(xhype_candles, hype_candles):
         xbias = "BAIXA"
     else:
         xbias = "LATERAL / MISTA"
+
     if xbias == bias and bias in ("ALTA", "BAIXA"):
         agreement = "ALINHADOS"
     elif xbias in ("ALTA", "BAIXA") and bias in ("ALTA", "BAIXA") and xbias != bias:
         agreement = "DIVERGÊNCIA"
     else:
         agreement = "SEM CONFIRMAÇÃO"
+
     change_1h = ((last["close"] / hdata[-5]["close"]) - 1) * 100
+    primary = metrics["15m"]
     return {
         "available": True, "price": last["close"], "trend": bias,
         "sma20": sma20, "sma50": sma50, "change_1h_pct": change_1h,
-        "correlation": corr, "correlation_samples": len(paired_x[-50:]),
+        # Compatibilidade com campos do relatório anterior.
+        "correlation": primary["correlation"],
+        "correlation_samples": primary["samples"],
+        "correlations": metrics, "lag": lag,
         "xhype_trend": xbias, "agreement": agreement,
     }
 
@@ -140,10 +210,32 @@ def send_hourly_report_if_due():
     hctx = snap.get('hyperliquid', {"available": False, "reason": "Sem dados HYPE."})
     if hctx.get("available"):
         corr_text = f"{hctx['correlation']:.3f}" if hctx.get("correlation") is not None else "indisponível"
+        corr_metrics = hctx.get("correlations", {})
+        def _metric_line(label):
+            item = corr_metrics.get(label, {})
+            corr_value = item.get("correlation")
+            beta_value = item.get("beta")
+            corr_label = f"{corr_value:+.3f}" if corr_value is not None else "n/d"
+            beta_label = f"{beta_value:+.2f}x" if beta_value is not None else "n/d"
+            return f"{label}: corr. {corr_label} | sensibilidade {beta_label} | {item.get('samples', 0)} pares"
+        lag = hctx.get("lag", {})
+        lag_value = lag.get("lag_candles")
+        if lag_value is None:
+            lag_text = "defasagem não estimada"
+        elif lag_value > 0:
+            lag_text = f"HYPE pode anteceder xHYPE em {lag_value * 15} min"
+        elif lag_value < 0:
+            lag_text = f"xHYPE pode anteceder HYPE em {abs(lag_value) * 15} min"
+        else:
+            lag_text = "sem defasagem (mesmo candle)"
+        lag_corr = lag.get("correlation")
+        lag_corr_text = f"{lag_corr:+.3f}" if lag_corr is not None else "n/d"
         lines[6:6] = [
             f"HYPE Hyperliquid: ${hctx['price']:.6f} | tendência {hctx['trend']}",
-            f"Variação HYPE (1h): {hctx['change_1h_pct']:+.2f}% | correlação xHYPE/HYPE: {corr_text} ({hctx['correlation_samples']} pares)",
-            f"Confirmação conjunta: {hctx['agreement']} (xHYPE: {hctx['xhype_trend']})",
+            f"Variação HYPE (1h): {hctx['change_1h_pct']:+.2f}%",
+            _metric_line("15m"), _metric_line("1h"), _metric_line("4h"),
+            f"Melhor defasagem observada: {lag_text} | corr. {lag_corr_text} ({lag.get('samples', 0)} pares)",
+            f"Confirmação de tendência: {hctx['agreement']} (xHYPE: {hctx['xhype_trend']})",
         ]
     else:
         lines[6:6] = [f"HYPE Hyperliquid: indisponível — {hctx.get('reason', 'falha na consulta')}"]
