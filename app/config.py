@@ -32,6 +32,12 @@ class Settings:
         "SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com"
     ).strip()
 
+    # HYPE é apenas referência de mercado; nunca é negociado pelo bot.
+    hyperliquid_info_url: str = os.getenv(
+        "HYPERLIQUID_INFO_URL", "https://api.hyperliquid.xyz/info"
+    ).strip()
+    hype_coin: str = os.getenv("HYPE_COIN", "HYPE").strip()
+
     # Perfil paper agressivo: percentual do patrimônio em xHYPE.
     risk_pct: float = _float("RISK_PCT", 0.05)
     daily_trade_limit: int = _int("DAILY_TRADE_LIMIT", 5)
