@@ -122,17 +122,35 @@ def _market_indicators(candles):
     atr = mean(trs[-14:]) if trs else 0.0
     avg_volume = mean(c["volume"] for c in data[-21:-1])
     volume_ratio = data[-1]["volume"] / avg_volume if avg_volume > 0 else None
-    if data[-1]["close"] > sma20 > sma50:
+    last = data[-1]
+    previous_20 = data[-21:-1]
+    recent_high = max(c["high"] for c in previous_20)
+    recent_low = min(c["low"] for c in previous_20)
+    price_above_sma20 = last["close"] > sma20
+    price_below_sma20 = last["close"] < sma20
+    breakout_up = last["close"] > recent_high
+    breakdown_down = last["close"] < recent_low
+    pullback_reclaim = last["low"] <= sma20 and last["close"] > sma20 and last["close"] > last["open"]
+    pullback_rejection = last["high"] >= sma20 and last["close"] < sma20 and last["close"] < last["open"]
+    volume_confirmed = volume_ratio is not None and volume_ratio >= 1.15
+    if last["close"] > sma20 > sma50:
         trend = "ALTA"
-    elif data[-1]["close"] < sma20 < sma50:
+    elif last["close"] < sma20 < sma50:
         trend = "BAIXA"
     else:
         trend = "LATERAL / MISTA"
     return {
-        "available": True, "price": data[-1]["close"], "trend": trend,
+        "available": True, "price": last["close"], "trend": trend,
         "sma20": sma20, "sma50": sma50, "rsi": rsi,
-        "atr": atr, "atr_pct": atr / data[-1]["close"] * 100 if data[-1]["close"] else 0,
+        "atr": atr, "atr_pct": atr / last["close"] * 100 if last["close"] else 0,
         "volume_ratio": volume_ratio,
+        "price_above_sma20": price_above_sma20,
+        "price_below_sma20": price_below_sma20,
+        "breakout_up": breakout_up, "breakdown_down": breakdown_down,
+        "pullback_reclaim": pullback_reclaim,
+        "pullback_rejection": pullback_rejection,
+        "volume_confirmed": volume_confirmed,
+        "recent_high_20": recent_high, "recent_low_20": recent_low,
     }
 
 
@@ -189,6 +207,15 @@ def _hyperliquid_context(xhype_candles, hype_candles, spot_coin="HYPE/USDC"):
         "sma20": sma20, "sma50": sma50, "rsi": hype_indicators["rsi"],
         "atr": hype_indicators["atr"], "atr_pct": hype_indicators["atr_pct"],
         "volume_ratio": hype_indicators["volume_ratio"], "change_1h_pct": change_1h,
+        "price_above_sma20": hype_indicators["price_above_sma20"],
+        "price_below_sma20": hype_indicators["price_below_sma20"],
+        "breakout_up": hype_indicators["breakout_up"],
+        "breakdown_down": hype_indicators["breakdown_down"],
+        "pullback_reclaim": hype_indicators["pullback_reclaim"],
+        "pullback_rejection": hype_indicators["pullback_rejection"],
+        "volume_confirmed": hype_indicators["volume_confirmed"],
+        "recent_high_20": hype_indicators["recent_high_20"],
+        "recent_low_20": hype_indicators["recent_low_20"],
         # Compatibilidade com campos do relatório anterior.
         "correlation": primary["correlation"],
         "correlation_samples": primary["samples"],

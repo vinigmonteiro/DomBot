@@ -1,11 +1,32 @@
-IMPORTANTE
-- Mescle os arquivos incluídos na pasta app/ com a pasta app/ do seu repositório.
-- Preserve app/telegram.py e qualquer outro arquivo do projeto que não esteja neste pacote.
-- Não substitua Dockerfile, requirements.txt, variáveis secretas, volume persistente nem DB_PATH.
-- O SQLite é preservado; apenas a tabela auxiliar paper_equity_history é criada com IF NOT EXISTS.
-- Adicione as novas variáveis do arquivo ENV-PERCENTUAIS-EXEMPLO.txt no Render.
-- Mantenha MODE=paper. Esta atualização não implementa nem permite execução real.
-- Faça backup do arquivo SQLite antes do deploy, sem apagar o original.
+DOMBOT — PESO HYPE SPOT 60% / xHYPE 40%
 
+Esta é uma atualização incremental para a versão PAPER integrada que já está implantada.
 
-ATUALIZAÇÃO DESTA VERSÃO: alertas Telegram agora explicam o racional técnico de cada abertura BUY/SELL e registram snapshot JSON dos indicadores na tabela paper_trades. A migração adiciona apenas a coluna decision_context_json; não apaga nem redefine saldos ou histórico. Não são necessárias novas Environment Variables.
+ARQUIVOS A SUBSTITUIR NO REPOSITÓRIO:
+- app/quality.py
+- app/main.py
+
+O arquivo tests/test_quality.py é opcional para execução dos testes no ambiente de desenvolvimento.
+
+NÃO há novas Environment Variables.
+NÃO altere config.py, storage.py, paper_portfolio.py, telegram.py, requirements.txt ou Dockerfile.
+NÃO apague, recrie ou substitua o SQLite /app/data/trading.db.
+Mantenha MODE=paper. Nenhuma ordem real é enviada.
+
+PESOS DO SCORE (0–100):
+HYPE Spot = 60 pontos:
+- Tendência: 25
+- Momentum/RSI: 15
+- Volume: 10
+- Estrutura (rompimento/pullback): 10
+
+xHYPE e relação entre ativos = 40 pontos:
+- Tendência xHYPE: 10
+- Gatilho técnico xHYPE: 15
+- Momentum/RSI xHYPE: 5
+- Correlação/beta: 5
+- Volatilidade xHYPE: 5
+
+O score continua sendo um filtro/diagnóstico e não substitui os gatilhos obrigatórios nem os filtros de segurança. Se HYPE Spot estiver indisponível, o score não inventa pontos de HYPE e compras continuam bloqueadas pela regra existente.
+
+Validação local realizada: compilação Python e 9 testes unitários aprovados. Não foi realizado deploy nem teste com APIs ao vivo.

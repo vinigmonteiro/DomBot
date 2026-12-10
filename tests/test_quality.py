@@ -34,10 +34,31 @@ class QualityTests(unittest.TestCase):
     def test_score_max_100(self):
         score, parts = confirmation_score(
             {"trend":"ALTA", "rsi":58, "volume_ratio":1.7, "atr_pct":1.0},
-            {"trend":"ALTA", "xhype_trend":"ALTA", "correlations":{"15m":{"correlation":0.7,"beta":2.2}}},
+            {"available": True, "trend":"ALTA", "xhype_trend":"ALTA", "rsi":58,
+             "volume_ratio":1.7, "breakout_up":True, "volume_confirmed":True,
+             "correlations":{"15m":{"correlation":0.7,"beta":2.2,"samples":100}}},
             {"kind":"BREAKOUT"})
         self.assertEqual(score, 100)
         self.assertEqual(sum(parts.values()), 100)
+        self.assertEqual(sum(v for k, v in parts.items() if k.startswith("HYPE Spot")), 60)
+        self.assertEqual(sum(v for k, v in parts.items() if k.startswith("xHYPE") or k == "Volatilidade xHYPE" or k == "Relação HYPE/xHYPE"), 40)
+
+    def test_hype_spot_has_60_percent_weight(self):
+        score, parts = confirmation_score(
+            {"trend":"ALTA", "rsi":58, "volume_ratio":1.7, "atr_pct":1.0},
+            {"available":True, "trend":"ALTA", "xhype_trend":"ALTA", "rsi":58,
+             "volume_ratio":1.7, "breakout_up":True, "volume_confirmed":True,
+             "correlations":{"15m":{"correlation":0.7,"beta":2.2,"samples":100}}},
+            {"kind":"BREAKOUT"})
+        self.assertEqual(sum(v for k, v in parts.items() if k.startswith("HYPE Spot")), 60)
+        self.assertEqual(score, 100)
+
+    def test_missing_hype_context_does_not_invent_hype_points(self):
+        score, parts = confirmation_score(
+            {"trend":"ALTA", "rsi":58, "volume_ratio":1.7, "atr_pct":1.0},
+            {"available":False}, {"kind":"BREAKOUT"})
+        self.assertEqual(sum(v for k, v in parts.items() if k.startswith("HYPE Spot")), 0)
+        self.assertLess(score, 65)
 
 if __name__ == "__main__":
     unittest.main()

@@ -65,43 +65,126 @@ def adaptive_risk(atr_pct: float):
     return 1.0, f"Risco normal (ATR {atr_pct:.2f}%)."
 
 
-def confirmation_score(xdiag: dict, hctx: dict | None, signal: dict | None):
-    """Score explicável de 0-100; nunca substitui os gatilhos técnicos obrigatórios."""
-    score = 0.0
-    parts = {}
-    htrend = (hctx or {}).get("trend")
-    xtrend = (hctx or {}).get("xhype_trend") or xdiag.get("trend")
-    parts["Tendência HYPE"] = 20 if htrend == "ALTA" else (0 if htrend == "BAIXA" else 8)
-    parts["Tendência xHYPE"] = 20 if xtrend == "ALTA" else (0 if xtrend == "BAIXA" else 8)
-    rsi = xdiag.get("rsi")
-    parts["Momentum RSI"] = 15 if rsi is not None and 50 <= rsi <= 68 else (8 if rsi is not None and 45 <= rsi < 50 else (4 if rsi is not None and 30 <= rsi < 45 else 0))
-    vol = xdiag.get("volume_ratio")
-    parts["Volume"] = 15 if vol is not None and vol >= 1.5 else (10 if vol is not None and vol >= 1.15 else 0)
-    parts["Gatilho técnico"] = 15 if signal else 0
-    corr = ((hctx or {}).get("correlations") or {}).get("15m", {}).get("correlation")
-    beta = ((hctx or {}).get("correlations") or {}).get("15m", {}).get("beta")
-    parts["Relação HYPE/xHYPE"] = 10 if corr is not None and corr >= 0.4 and beta is not None and beta > 0 else (5 if corr is not None and corr > 0 else 0)
-    atr_pct = xdiag.get("atr_pct")
-    parts["Volatilidade"] = 5 if atr_pct is not None and 0 < atr_pct < settings.atr_high_threshold_pct else (2 if atr_pct is not None and atr_pct < settings.atr_block_threshold_pct else 0)
-    score = sum(parts.values())
-    return round(score, 1), parts
+def _relation_score(hctx: dict | None) -> float:
+    """Componente relacional: só pontua com amostra confiável e beta positivo."""
+    metrics = (hctx or {}).get("correlations") or {}
+    m = metrics.get("15m") or {}
+    corr, beta, samples = m.get("correlation"), m.get("beta"), m.get("samples", 0)
+    if corr is None or beta is None or samples < 30:
+        return 0.0
+    if corr >= 0.50 and beta > 0:
+        return 5.0
+    if corr >= 0.25 and beta > 0:
+        return 3.0
+    return 0.0
 
+
+def _hype_structure_score(hctx: dict | None, side: str) -> float:
+    """Pontua estrutura de preço do HYPE Spot, limitada ao peso de 10 pontos."""
+    hctx = hctx or {}
+    if not hctx.get("available"):
+        return 0.0
+    if side == "BUY":
+        if hctx.get("breakout_up") and hctx.get("volume_confirmed"):
+            return 10.0
+        if hctx.get("price_above_sma20"):
+            return 7.0
+        if hctx.get("pullback_reclaim"):
+            return 5.0
+    else:
+        if hctx.get("breakdown_down") and hctx.get("volume_confirmed"):
+            return 10.0
+        if hctx.get("price_below_sma20"):
+            return 7.0
+        if hctx.get("pullback_rejection"):
+            return 5.0
+    return 0.0
+
+
+def _momentum_points(rsi, side: str, maximum: float) -> float:
+    if rsi is None:
+        return 0.0
+    if side == "BUY":
+        if 52 <= rsi <= 68:
+            return maximum
+        if 48 <= rsi < 52 or 68 < rsi <= 72:
+            return maximum * 0.6
+        if 42 <= rsi < 48:
+            return maximum * 0.3
+    else:
+        if 32 <= rsi <= 48:
+            return maximum
+        if 28 <= rsi < 32 or 48 < rsi <= 52:
+            return maximum * 0.6
+        if 22 <= rsi < 28:
+            return maximum * 0.3
+    return 0.0
+
+
+def _volume_points(volume_ratio, maximum: float) -> float:
+    if volume_ratio is None:
+        return 0.0
+    if volume_ratio >= 1.5:
+        return maximum
+    if volume_ratio >= 1.15:
+        return maximum * 0.7
+    if volume_ratio >= 1.0:
+        return maximum * 0.3
+    return 0.0
+
+
+def _volatility_points(atr_pct) -> float:
+    if atr_pct is None or not isfinite(float(atr_pct)) or atr_pct <= 0:
+        return 0.0
+    if atr_pct < settings.atr_reduce_threshold_pct:
+        return 5.0
+    if atr_pct < settings.atr_high_threshold_pct:
+        return 3.5
+    if atr_pct < settings.atr_block_threshold_pct:
+        return 1.5
+    return 0.0
+
+
+def _weighted_confirmation_score(xdiag: dict, hctx: dict | None, signal: dict | None, side: str):
+    """Distribuição aprovada: 60% HYPE Spot e 40% xHYPE (score 0-100)."""
+    hctx = hctx or {}
+    htrend = hctx.get("trend") if hctx.get("available") else None
+    xtrend = hctx.get("xhype_trend") or xdiag.get("trend")
+
+    if side == "BUY":
+        hype_trend = (25.0 if htrend == "ALTA" else (0.0 if htrend == "BAIXA" else 12.5)) if hctx.get("available") else 0.0
+        xhype_trend = 10.0 if xtrend == "ALTA" else (0.0 if xtrend == "BAIXA" else 5.0)
+        x_trigger = 15.0 if signal else 0.0
+    else:
+        hype_trend = (25.0 if htrend == "BAIXA" else (0.0 if htrend == "ALTA" else 12.5)) if hctx.get("available") else 0.0
+        xhype_trend = 10.0 if xtrend == "BAIXA" else (0.0 if xtrend == "ALTA" else 5.0)
+        x_trigger = 15.0 if signal else 0.0
+
+    h_momentum = _momentum_points(hctx.get("rsi"), side, 15.0)
+    h_volume = _volume_points(hctx.get("volume_ratio"), 10.0)
+    h_structure = _hype_structure_score(hctx, side)
+    x_momentum = _momentum_points(xdiag.get("rsi"), side, 5.0)
+    relation = _relation_score(hctx)
+    volatility = _volatility_points(xdiag.get("atr_pct"))
+
+    parts = {
+        "HYPE Spot — tendência": hype_trend,
+        "HYPE Spot — momentum/RSI": h_momentum,
+        "HYPE Spot — volume": h_volume,
+        "HYPE Spot — estrutura": h_structure,
+        "xHYPE — tendência": xhype_trend,
+        "xHYPE — gatilho técnico": x_trigger,
+        "xHYPE — momentum/RSI": x_momentum,
+        "Relação HYPE/xHYPE": relation,
+        "Volatilidade xHYPE": volatility,
+    }
+    return round(sum(parts.values()), 1), parts
+
+
+def confirmation_score(xdiag: dict, hctx: dict | None, signal: dict | None):
+    """Score BUY 0-100: HYPE Spot pesa 60%; xHYPE e relação pesam 40%."""
+    return _weighted_confirmation_score(xdiag, hctx, signal, "BUY")
 
 def sell_confirmation_score(xdiag: dict, hctx: dict | None, signal: dict | None):
-    """Score descritivo SELL 0-100; informativo, não substitui gatilhos nem bloqueia redução de inventário."""
-    parts = {}
-    htrend = (hctx or {}).get("trend")
-    xtrend = (hctx or {}).get("xhype_trend") or xdiag.get("trend")
-    parts["Tendência HYPE"] = 20 if htrend == "BAIXA" else (8 if htrend == "LATERAL / MISTA" else 0)
-    parts["Tendência xHYPE"] = 20 if xtrend == "BAIXA" else (8 if xtrend == "LATERAL/MISTA" else 0)
-    rsi = xdiag.get("rsi")
-    parts["Momentum vendedor"] = 15 if rsi is not None and rsi < 40 else (8 if rsi is not None and rsi < 50 else 0)
-    vol = xdiag.get("volume_ratio")
-    parts["Volume"] = 15 if vol is not None and vol >= 1.5 else (10 if vol is not None and vol >= 1.15 else 0)
-    parts["Gatilho vendedor"] = 15 if signal else 0
-    corr = ((hctx or {}).get("correlations") or {}).get("15m", {}).get("correlation")
-    beta = ((hctx or {}).get("correlations") or {}).get("15m", {}).get("beta")
-    parts["Relação HYPE/xHYPE"] = 10 if corr is not None and corr >= 0.4 and beta is not None and beta > 0 else (5 if corr is not None and corr > 0 else 0)
-    atr_pct = xdiag.get("atr_pct")
-    parts["Volatilidade"] = 5 if atr_pct is not None and 0 < atr_pct < settings.atr_high_threshold_pct else (2 if atr_pct is not None and atr_pct < settings.atr_block_threshold_pct else 0)
-    return round(sum(parts.values()), 1), parts
+    """Score SELL 0-100 com a mesma distribuição 60% HYPE Spot / 40% xHYPE."""
+    return _weighted_confirmation_score(xdiag, hctx, signal, "SELL")
