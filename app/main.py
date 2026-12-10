@@ -1,4 +1,4 @@
-import logging, time
+import logging, time, requests
 from datetime import datetime
 from statistics import mean
 from zoneinfo import ZoneInfo
@@ -328,6 +328,143 @@ def cycle():
     send_daily_report_if_due()
     logging.info('Ciclo xHYPE concluído.')
 
+# --- Atendimento informativo pelo Telegram (somente chat autorizado) ---
+_telegram_update_offset = 0
+_telegram_last_poll = 0.0
+
+
+def _telegram_answer(text):
+    """Responde perguntas informativas; nunca cria/fecha posições."""
+    q = (text or '').strip().lower()
+    snap = latest_snapshot or {}
+    positions = _xhype_positions()
+
+    if not q or q in ('/start', '/ajuda', '/help', 'ajuda', 'menu', '/menu') or 'o que voce pode' in q or 'o que você pode' in q:
+        return (
+            '🤖 *DomBot — consultas disponíveis*\n\n'
+            'Você pode perguntar em linguagem natural ou usar:\n'
+            '• /status — resumo do bot e mercado\n'
+            '• /preco — preço e patrimônio xHYPE\n'
+            '• /saldo — saldo xHYPE da carteira (somente leitura)\n'
+            '• /posicoes — posições paper abertas\n'
+            '• /analise — indicadores e condições dos gatilhos\n'
+            '• /hype — contexto do HYPE na Hyperliquid\n'
+            '• /correlacao — correlação e sensibilidade 15m/1h/4h\n'
+            '• /historico — resumo das métricas nas últimas 24h\n'
+            '• /ajuda — esta mensagem\n\n'
+            'Exemplos: “qual o preço do xHYPE?”, “como está o RSI?”, “tem posição aberta?”\n'
+            'Somente informações. O bot não executa ordens reais.'
+        )
+
+    wants_positions = any(k in q for k in ('/posicoes', '/posições', 'posicao', 'posição', 'posicoes', 'posições', 'ordens abertas'))
+    wants_balance = any(k in q for k in ('/saldo', 'saldo', 'quantos xhype', 'quantidade de xhype'))
+    wants_corr = any(k in q for k in ('/correlacao', '/correlação', 'correlacao', 'correlação', 'beta', 'sensibilidade', 'defasagem'))
+    wants_history = any(k in q for k in ('/historico', '/histórico', 'historico', 'histórico', 'ultimas 24', 'últimas 24'))
+    wants_hype = any(k in q for k in ('/hype', 'hyperliquid', 'preço do hype', 'preco do hype', 'hype agora'))
+    wants_analysis = any(k in q for k in ('/analise', '/análise', 'analise', 'análise', 'rsi', 'atr', 'gatilho', 'gatilhos', 'tendencia', 'tendência', 'sinal'))
+    wants_price = any(k in q for k in ('/preco', '/preço', 'preco', 'preço', 'cotacao', 'cotação', 'patrimonio', 'patrimônio', 'equity'))
+    wants_status = any(k in q for k in ('/status', 'status', 'como está', 'como esta', 'resumo'))
+
+    if not snap:
+        return 'Ainda não tenho uma leitura de mercado nesta execução. Aguarde o próximo ciclo de 15 minutos e pergunte novamente. Use /ajuda para ver as consultas.'
+
+    if wants_positions:
+        if not positions:
+            return f'📂 *Posições paper xHYPE*\nNenhuma posição aberta.\nLimite simultâneo: {settings.max_positions}.\nNenhuma ordem real foi enviada.'
+        lines = [f'📂 *Posições paper xHYPE: {len(positions)}/{settings.max_positions}*']
+        for p in positions:
+            lines.append(f"#{p['id']} | {p['kind']} | entrada ${float(p['entry']):.8f} | stop ${float(p['stop']):.8f} | alvo ${float(p['target']):.8f} | quantidade {float(p['quantity']):.6f}")
+        return '\n'.join(lines) + '\n\nSomente simulação.'
+
+    if wants_history:
+        h = get_context_summary(24)
+        if not int(h.get('readings') or 0):
+            return '📚 Ainda não há leituras suficientes no histórico das últimas 24h.'
+        def fmt(k, suffix=''):
+            v=h.get(k); return f'{v:+.3f}{suffix}' if v is not None else 'n/d'
+        return (f"📚 *Histórico HYPE/xHYPE — 24h*\nLeituras: {h['readings']}\n"
+                f"Correlação média: 15m {fmt('avg_corr_15m')} | 1h {fmt('avg_corr_1h')} | 4h {fmt('avg_corr_4h')}\n"
+                f"Beta médio: 1h {fmt('avg_beta_1h','x')} | 4h {fmt('avg_beta_4h','x')}\n"
+                f"Contexto: {int(h.get('aligned') or 0)} alinhadas | {int(h.get('divergences') or 0)} divergências | {int(h.get('unconfirmed') or 0)} sem confirmação.")
+
+    if wants_corr:
+        hctx=snap.get('hyperliquid') or {}
+        if not hctx.get('available'):
+            return 'Correlação indisponível no momento: ' + str(hctx.get('reason','sem dados HYPE'))
+        ms=hctx.get('correlations') or {}
+        out=['📈 *Correlação xHYPE × HYPE*']
+        for label in ('15m','1h','4h'):
+            m=ms.get(label) or {}
+            c=m.get('correlation'); b=m.get('beta')
+            out.append(f"{label}: corr. {c:+.3f}" if c is not None else f'{label}: corr. n/d')
+            out[-1] += f" | beta {b:+.2f}x" if b is not None else ' | beta n/d'
+            out[-1] += f" | {m.get('samples',0)} pares"
+        lag=hctx.get('lag') or {}
+        out.append(f"Defasagem: {lag.get('lag_candles')} candles | corr. {lag.get('correlation')}")
+        out.append('Beta é sensibilidade histórica, não alavancagem fixa. Métrica apenas informativa.')
+        return '\n'.join(out)
+
+    if wants_hype:
+        h=snap.get('hyperliquid') or {}
+        if not h.get('available'): return 'HYPE/Hyperliquid indisponível: '+str(h.get('reason','sem dados'))
+        return (f"🟣 *HYPE — Hyperliquid*\nPreço: ${h.get('price',0):.6f}\nTendência: {h.get('trend','n/d')}\n"
+                f"Variação 1h: {h.get('change_1h_pct',0):+.2f}%\nContexto conjunto: {h.get('agreement','n/d')}.")
+
+    if wants_analysis:
+        d=snap.get('diagnostics') or {}
+        lines=['🔎 *Análise técnica xHYPE*',f"Tendência: {snap.get('trend','n/d')}",
+               f"RSI(14): {d.get('rsi'):.1f}" if d.get('rsi') is not None else 'RSI: n/d',
+               f"ATR: ${d.get('atr',0):.8f} ({d.get('atr_pct',0):.2f}%)",
+               f"Volume atual/média: {d.get('volume_ratio'):.2f}x" if d.get('volume_ratio') is not None else 'Volume: n/d']
+        lines += [f"{'OK' if ok else 'PENDENTE'} — {name}" for name,ok in (d.get('checks') or {}).items()]
+        lines += ['Motivos: '+r for r in (d.get('reasons') or [])]
+        return '\n'.join(lines)
+
+    if wants_balance or wants_price or wants_status:
+        bal=float(snap.get('balance',0)); price=float(snap.get('price',0)); equity=float(snap.get('equity',bal*price))
+        if wants_balance and not (wants_price or wants_status):
+            return f'💰 *Saldo xHYPE (somente leitura)*\n{bal:.8f} xHYPE\nPreço de referência: ${price:.8f}\nPatrimônio-base: ${equity:.2f}'
+        return (f"📊 *DomBot — status xHYPE*\nModo: PAPER\nPreço: ${price:.8f}\nSaldo: {bal:.8f} xHYPE\n"
+                f"Patrimônio-base: ${equity:.2f}\nTendência: {snap.get('trend','n/d')}\n"
+                f"Posições abertas: {len(positions)}/{settings.max_positions}\n"
+                f"Sinal atual: {'sim' if snap.get('signal') else 'nenhum confirmado'}\nNenhuma transação real enviada.")
+
+    return 'Não entendi exatamente o que você quer consultar. Tente /ajuda ou pergunte sobre preço, saldo, posições, análise, HYPE, correlação ou histórico.'
+
+
+def poll_telegram_questions():
+    """Consulta mensagens novas do chat autorizado, sem interferir no ciclo paper."""
+    global _telegram_update_offset, _telegram_last_poll
+    if not settings.telegram_bot_token or not settings.telegram_chat_id:
+        return
+    now=time.monotonic()
+    if now-_telegram_last_poll < 4:
+        return
+    _telegram_last_poll=now
+    url=f'https://api.telegram.org/bot{settings.telegram_bot_token}/getUpdates'
+    try:
+        response=requests.get(url, params={'offset':_telegram_update_offset,'timeout':0,'allowed_updates':'["message"]'}, timeout=8)
+        response.raise_for_status()
+        payload=response.json()
+        if not payload.get('ok'):
+            logging.warning('Telegram getUpdates retornou resposta não OK.')
+            return
+        for update in payload.get('result',[]):
+            _telegram_update_offset=max(_telegram_update_offset,int(update.get('update_id',0))+1)
+            msg=update.get('message') or {}
+            chat=msg.get('chat') or {}
+            text_in=msg.get('text') or ''
+            # Restringe respostas ao chat_id configurado no Render.
+            if str(chat.get('id','')) != str(settings.telegram_chat_id) or not text_in:
+                continue
+            try:
+                send(_telegram_answer(text_in))
+            except Exception:
+                logging.exception('Falha ao responder pergunta no Telegram.')
+    except Exception as exc:
+        logging.warning('Consulta de mensagens Telegram falhou: %s', type(exc).__name__)
+
+
 def main():
     if settings.mode != 'paper': raise SystemExit('Projeto exclusivamente paper: MODE deve permanecer paper.')
     if not settings.birdeye_api_key: raise SystemExit('Configure BIRDEYE_API_KEY antes de iniciar.')
@@ -344,9 +481,10 @@ def main():
                 except Exception: logging.exception('Falha ao notificar erro.')
             next_cycle = time.monotonic() + settings.poll_minutes * 60
         try:
+            poll_telegram_questions()
             send_hourly_report_if_due()
             send_daily_report_if_due()
         except Exception: logging.exception('Falha ao enviar relatório periódico.')
-        time.sleep(30)
+        time.sleep(5)
 
 if __name__ == '__main__': main()
