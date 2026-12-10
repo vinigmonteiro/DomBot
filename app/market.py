@@ -130,3 +130,63 @@ def get_wallet_token_balance():
         if amount is not None:
             total += float(amount)
     return total
+
+
+def get_hype_candles():
+    """
+    Consulta candles públicos de 15 minutos do perp HYPE na Hyperliquid.
+    Fonte somente informativa: não consulta carteira nem envia ordens.
+    """
+    now_ms = int(time.time() * 1000)
+    payload = {
+        "type": "candleSnapshot",
+        "req": {
+            "coin": settings.hype_coin,
+            "interval": "15m",
+            "startTime": now_ms - settings.candle_limit * 15 * 60 * 1000,
+            "endTime": now_ms,
+        },
+    }
+    last_error = None
+    for attempt in range(3):
+        try:
+            response = requests.post(
+                settings.hyperliquid_info_url,
+                json=payload,
+                headers={"Content-Type": "application/json"},
+                timeout=20,
+            )
+            if response.status_code == 429 or response.status_code >= 500:
+                if attempt < 2:
+                    time.sleep(2 * (attempt + 1))
+                    continue
+            response.raise_for_status()
+            raw = response.json()
+            if not isinstance(raw, list):
+                raise RuntimeError("Resposta inesperada da Hyperliquid.")
+            candles = []
+            for item in raw:
+                try:
+                    candles.append({
+                        "time": int(item["t"]) // 1000,
+                        "open": float(item["o"]),
+                        "high": float(item["h"]),
+                        "low": float(item["l"]),
+                        "close": float(item["c"]),
+                        "volume": float(item.get("v", 0) or 0),
+                    })
+                except (KeyError, TypeError, ValueError):
+                    continue
+            candles.sort(key=lambda candle: candle["time"])
+            if len(candles) < 35:
+                raise RuntimeError(
+                    f"Hyperliquid: histórico insuficiente ({len(candles)} candles)."
+                )
+            return candles
+        except (requests.RequestException, ValueError, RuntimeError) as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
+    raise RuntimeError(
+        f"Falha ao consultar HYPE na Hyperliquid: {type(last_error).__name__}"
+    )
