@@ -34,8 +34,8 @@ class Settings:
 
     # Perfil paper agressivo: percentual do patrimônio em xHYPE.
     risk_pct: float = _float("RISK_PCT", 0.05)
-    daily_loss_pct: float = _float("DAILY_LOSS_PCT", 0.05)
-    weekly_loss_pct: float = _float("WEEKLY_LOSS_PCT", 0.10)
+    daily_trade_limit: int = _int("DAILY_TRADE_LIMIT", 5)
+    weekly_trade_limit: int = _int("WEEKLY_TRADE_LIMIT", 25)
     min_rr: float = _float("MIN_RR", 2.5)
     max_rr: float = _float("MAX_RR", 3.0)
     stop_atr_multiple: float = _float("STOP_ATR_MULTIPLE", 2.0)
