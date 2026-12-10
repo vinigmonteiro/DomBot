@@ -46,7 +46,9 @@ def evaluate(symbol, candles, equity_usd, available_notional_usd):
     uptrend = sma20 > sma50
     price_above_sma20 = last['close'] > sma20
     breakout_price = last['close'] > recent_high
-    volume_ok = avg_vol <= 0 or last['volume'] >= avg_vol * 1.15
+    # Rompimento exige volume válido e >= 1,15x a média.
+    # Média ausente/zero não deve liberar o gatilho por falta de dados.
+    volume_ok = avg_vol > 0 and last['volume'] >= avg_vol * 1.15
     pullback_touch = last['low'] <= sma20
     pullback_reclaim = last['close'] > sma20 and last['close'] > last['open']
     breakout_gap_pct = ((recent_high / last['close']) - 1) * 100 if last['close'] else 0
@@ -81,7 +83,11 @@ def evaluate(symbol, candles, equity_usd, available_notional_usd):
     if not breakout_price:
         diag['reasons'].append(f'Rompimento não confirmado; faltam {max(0, breakout_gap_pct):.3f}% até a máxima recente.' if last['close'] <= recent_high else 'Sem rompimento válido.')
     if breakout_price and not volume_ok:
-        diag['reasons'].append(f'Volume abaixo do filtro: {vol_ratio:.2f}x a média; exigido 1.15x.' if vol_ratio is not None else 'Volume médio indisponível.')
+        diag['reasons'].append(f'Volume abaixo do filtro: {vol_ratio:.2f}x a média; exigido 1.15x.' if vol_ratio is not None else 'Volume médio indisponível; rompimento não pode ser confirmado.')
+    if last['volume'] <= 0:
+        diag['warnings'].append('Volume do último candle fechado veio zerado; conferir a fonte de OHLCV antes de confiar na confirmação de rompimento.')
+    elif avg_vol <= 0:
+        diag['warnings'].append('Média de volume indisponível/zerada; confirmação de rompimento desabilitada por segurança.')
     if uptrend and not (pullback_touch and pullback_reclaim):
         diag['reasons'].append('Pullback não confirmado: precisa tocar SMA20 e fechar comprador acima dela.')
 
