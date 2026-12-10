@@ -1,0 +1,26 @@
+# DomBot — atualização de diagnóstico e limite de posições
+
+Esta atualização mantém o projeto exclusivamente em **MODO PAPER**, com operações simuladas somente em xHYPE. HYPE na Hyperliquid continua sendo apenas referência informativa.
+
+## Arquivos para substituir no GitHub
+Substitua somente estes arquivos dentro de `app/`:
+- `config.py`
+- `main.py`
+- `strategy.py`
+
+Não substitua `storage.py`, `telegram.py`, o Dockerfile, nem qualquer arquivo do banco SQLite. Não apague nem reinicialize o disco persistente do Render.
+
+## Correções
+
+1. **Limite de posições:** o código agora garante no mínimo 5 posições simultâneas xHYPE, mesmo que exista no Render uma variável antiga `MAX_POSITIONS=2`. O relatório horário e o diário mostram a contagem `abertas/5` e identificam explicitamente que são posições xHYPE.
+2. **Relatório diário:** passa a mostrar o limite de posições configurado e os limites diário/semanal a partir das configurações, em vez de valores fixos no texto.
+3. **Volume:** rompimento só é confirmado se houver média de volume válida e volume do candle fechado de pelo menos 1,15x essa média. Média zerada/indisponível não libera o rompimento. Candle fechado com volume zerado gera alerta diagnóstico.
+4. **Demais filtros:** tendência, rompimento, pullback, RSI, ATR, stop, alvo e dimensionamento permanecem sem alteração. O filtro de volume não é aplicado ao gatilho de pullback, preservando a regra anterior.
+
+## Publicação
+1. Faça backup do repositório antes de substituir os três arquivos.
+2. Substitua os arquivos acima e faça commit na branch `main`.
+3. Aguarde o deploy automático do Render.
+4. Confira no log/relatório que o limite aparece como `0/5` (ou a quantidade real de posições abertas sobre 5).
+
+Não é necessário criar chave da Hyperliquid. Mantenha as credenciais existentes como variáveis de ambiente no Render. Não compartilhe tokens ou chaves.
