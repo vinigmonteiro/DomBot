@@ -131,3 +131,51 @@ def analyze(symbol, candles, equity_usd, available_notional_usd):
     """Compatibilidade: retorna apenas o sinal; use evaluate para diagnóstico."""
     signal, _ = evaluate(symbol, candles, equity_usd, available_notional_usd)
     return signal
+
+
+def evaluate_sell(candles):
+    """Sinal de VENDA spot: reduz xHYPE em frações; nunca abre short."""
+    data = candles[:-1]
+    if len(data) < 50:
+        return None, {'reasons': ['Histórico insuficiente para avaliar venda.'], 'checks': {}}
+    last = data[-1]
+    closes = [c['close'] for c in data]
+    sma20, sma50 = mean(closes[-20:]), mean(closes[-50:])
+    atr = _atr(data)
+    recent = data[-21:-1]
+    recent_low = min(c['low'] for c in recent)
+    avg_vol = mean(c['volume'] for c in recent)
+    vol_ratio = last['volume'] / avg_vol if avg_vol > 0 else None
+    volume_ok = avg_vol > 0 and last['volume'] >= avg_vol * 1.15
+    downtrend = sma20 < sma50
+    breakdown = last['close'] < recent_low and volume_ok
+    rejection = last['high'] >= sma20 and last['close'] < sma20 and last['close'] < last['open'] and downtrend
+    signal_kind = 'BREAKDOWN' if downtrend and breakdown else ('REJEICAO_SMA20' if rejection else None)
+    diag = {
+        'trend': 'BAIXA' if downtrend and last['close'] < sma20 else ('ALTA' if last['close'] > sma20 > sma50 else 'LATERAL/MISTA'),
+        'price': last['close'], 'sma20': sma20, 'sma50': sma50, 'atr': atr,
+        'atr_pct': (atr / last['close'] * 100) if last['close'] else 0,
+        'volume_ratio': vol_ratio,
+        'checks': {'SMA20<SMA50': downtrend, 'perda da mínima 20 candles + volume': breakdown,
+                   'rejeição bearish na SMA20': rejection},
+        'reasons': [], 'warnings': [],
+    }
+    if not signal_kind:
+        if not downtrend: diag['reasons'].append('Venda aguardando tendência de baixa: SMA20 precisa ficar abaixo da SMA50.')
+        if downtrend and not (breakdown or rejection): diag['reasons'].append('Sem rompimento vendedor confirmado ou rejeição bearish da SMA20.')
+        if avg_vol <= 0: diag['warnings'].append('Volume médio indisponível; rompimento vendedor desabilitado.')
+        return None, diag
+    if atr <= 0 or last['close'] <= 0:
+        diag['reasons'].append('ATR/preço inválido para dimensionar venda.')
+        return None, diag
+    stop_distance = settings.stop_atr_multiple * atr
+    if stop_distance <= 0:
+        return None, diag
+    rr = max(settings.min_rr, min(settings.max_rr, 2.75))
+    entry = last['close']
+    signal = {'side': 'SELL', 'kind': signal_kind, 'entry': entry,
+              'stop': entry + stop_distance, 'target': max(0.00000001, entry - rr * stop_distance),
+              'quantity': 0.0, 'notional': 0.0, 'risk': 0.0, 'rr': rr,
+              'candle_time': last['time'], 'reason': 'Sinal vendedor confirmado por tendência e preço/volume.'}
+    diag['signal'] = signal_kind
+    return signal, diag

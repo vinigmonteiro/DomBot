@@ -1,13 +1,15 @@
-import logging, time, requests
+import logging, time
 from datetime import datetime
 from statistics import mean
 from zoneinfo import ZoneInfo
 from .config import settings
 from .market import get_candles, get_wallet_token_balance, get_hype_candles
-from .strategy import evaluate
-from .storage import (has_signal, open_positions, add_signal, close_position,
-    get_daily_report, daily_report_already_sent, mark_daily_report_sent,
-    get_trade_counts, hourly_report_already_sent, mark_hourly_report_sent)
+from .strategy import evaluate, evaluate_sell
+from .storage import (daily_report_already_sent, mark_daily_report_sent,
+    hourly_report_already_sent, mark_hourly_report_sent)
+from .paper_portfolio import (initialize as initialize_portfolio, snapshot as portfolio_snapshot,
+    open_trades, counts_since, has_trade, open_trade, close_triggered, performance)
+
 from .telegram import send
 from .analytics_history import record_context, get_context_summary
 
@@ -15,22 +17,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 SAO_PAULO = ZoneInfo("America/Sao_Paulo")
 latest_snapshot = None
 
-def _xhype_positions():
-    return [p for p in open_positions() if p['symbol'] == 'xHYPE']
-
 def _pnl_label(value):
     return f"+US${value:.2f}" if value > 0 else (f"-US${abs(value):.2f}" if value < 0 else "US$0.00")
-
-def manage_paper_positions(market_data):
-    candles = market_data.get('xHYPE')
-    if not candles or len(candles) < 2: return
-    last = candles[-2]
-    for pos in _xhype_positions():
-        exit_price = pos['stop'] if last['low'] <= pos['stop'] else (pos['target'] if last['high'] >= pos['target'] else None)
-        if exit_price is not None:
-            pnl = (exit_price - pos['entry']) * pos['quantity']
-            close_position(pos['id'], exit_price, pnl)
-            send(f"📕 PAPER TRADE ENCERRADO #{pos['id']} — xHYPE\nSaída: ${exit_price:.8f}\nResultado simulado: {_pnl_label(pnl)}")
 
 def _trend(candles):
     data = candles[:-1]
@@ -179,291 +167,140 @@ def _hyperliquid_context(xhype_candles, hype_candles):
 def send_hourly_report_if_due():
     global latest_snapshot
     now = datetime.now(SAO_PAULO)
-    if now.minute < 0: return
     report_hour = now.strftime('%Y-%m-%d %H')
-    if hourly_report_already_sent(report_hour) or not latest_snapshot: return
+    if hourly_report_already_sent(report_hour) or not latest_snapshot:
+        return
     snap = latest_snapshot
-    positions = _xhype_positions()
-    price = snap['price']
-    floating = sum((price - float(p['entry'])) * float(p['quantity']) for p in positions)
-    counts = get_trade_counts(now)
-    today_closed = get_daily_report(now.date().isoformat())
-    signal = snap['signal']
-    diag = snap['diagnostics']
-    signal_text = f"{signal['kind']} detectado; entrada teórica ${signal['entry']:.8f}, stop ${signal['stop']:.8f}, alvo ${signal['target']:.8f}." if signal else 'Nenhum novo sinal confirmado no último ciclo.'
+    pf = snap['portfolio']
+    open_items = pf['open_trades']
+    action = snap.get('action_signal')
+    action_text = (f"{action['side']} {action['kind']} | entrada ${action['entry']:.8f}, stop ${action['stop']:.8f}, alvo ${action['target']:.8f}"
+                   if action else 'Nenhum gatilho confirmado neste candle.')
     lines = [
-        f"🕐 ACOMPANHAMENTO HORÁRIO — {now.strftime('%d/%m/%Y %H:%M')} (Brasília)",
-        'DomBot | xHYPE | Modo paper', '',
-        f"Preço de referência: ${price:.8f}",
-        f"Patrimônio-base xHYPE: ${snap['equity']:.2f} ({snap['balance']:.8f} xHYPE)",
-        f"Tendência técnica: {snap['trend']}",
-        f"Estudo do sinal: {signal_text}",
-        f"RSI(14): {diag.get('rsi'):.1f}" if diag.get('rsi') is not None else 'RSI(14): indisponível',
-        f"ATR: ${diag.get('atr', 0):.8f} ({diag.get('atr_pct', 0):.2f}% do preço) | SMA20/SMA50: {diag.get('sma_gap_pct', 0):.3f}%",
-        f"Volume atual/média: {diag.get('volume_ratio'):.2f}x" if diag.get('volume_ratio') is not None else 'Volume atual/média: indisponível',
-        'Condições dos gatilhos:',
-        *[f"• {'OK' if ok else 'PENDENTE'} — {name}" for name, ok in diag.get('checks', {}).items()],
-        *([f"⚠️ {w}" for w in diag.get('warnings', [])]),
-        *([f"Motivo sem entrada: {r}" for r in diag.get('reasons', [])[:3]] if not signal else []),
-        '',
-        f"Posições abertas xHYPE: {len(positions)}/{settings.max_positions}",
+        f"🕐 DOMBOT — CARTEIRA PAPER xHYPE | {now.strftime('%d/%m/%Y %H:%M')} (Brasília)",
+        f"Preço xHYPE: ${snap['price']:.8f}",
+        f"Patrimônio simulado: US${pf['equity']:.2f}",
+        f"Saldo xHYPE livre: {pf['xhype_free']:.8f}",
+        f"Caixa simulado livre: US${pf['cash_free']:.2f}",
+        f"Alocação máxima por operação: {settings.max_allocation_pct:.0%} do patrimônio",
+        f"Análise: {action_text}",
+        f"Tendência xHYPE: {snap['trend']}",
+        f"RSI(14): {snap['diagnostics'].get('rsi'):.1f}" if snap['diagnostics'].get('rsi') is not None else 'RSI(14): indisponível',
+        f"ATR: ${snap['diagnostics'].get('atr', 0):.8f} ({snap['diagnostics'].get('atr_pct', 0):.2f}%)",
+        f"Volume: {snap['diagnostics'].get('volume_ratio'):.2f}x média" if snap['diagnostics'].get('volume_ratio') is not None else 'Volume: indisponível',
+        'Gatilhos:',
+        *[f"• {'OK' if ok else 'PENDENTE'} — {name}" for name, ok in snap['diagnostics'].get('checks', {}).items()],
+        *[f"⚠️ {w}" for w in snap['diagnostics'].get('warnings', [])],
+        *[f"ℹ️ {r}" for r in snap['diagnostics'].get('reasons', [])[:3]],
+        '', f"Operações abertas: {len(open_items)}/{settings.max_positions}",
     ]
-    hctx = snap.get('hyperliquid', {"available": False, "reason": "Sem dados HYPE."})
-    if hctx.get("available"):
-        corr_text = f"{hctx['correlation']:.3f}" if hctx.get("correlation") is not None else "indisponível"
-        corr_metrics = hctx.get("correlations", {})
-        def _metric_line(label):
-            item = corr_metrics.get(label, {})
-            corr_value = item.get("correlation")
-            beta_value = item.get("beta")
-            corr_label = f"{corr_value:+.3f}" if corr_value is not None else "n/d"
-            beta_label = f"{beta_value:+.2f}x" if beta_value is not None else "n/d"
-            return f"{label}: corr. {corr_label} | sensibilidade {beta_label} | {item.get('samples', 0)} pares"
-        lag = hctx.get("lag", {})
-        lag_value = lag.get("lag_candles")
-        if lag_value is None:
-            lag_text = "defasagem não estimada"
-        elif lag_value > 0:
-            lag_text = f"HYPE pode anteceder xHYPE em {lag_value * 15} min"
-        elif lag_value < 0:
-            lag_text = f"xHYPE pode anteceder HYPE em {abs(lag_value) * 15} min"
-        else:
-            lag_text = "sem defasagem (mesmo candle)"
-        lag_corr = lag.get("correlation")
-        lag_corr_text = f"{lag_corr:+.3f}" if lag_corr is not None else "n/d"
-        lines[6:6] = [
-            f"HYPE Hyperliquid: ${hctx['price']:.6f} | tendência {hctx['trend']}",
-            f"Variação HYPE (1h): {hctx['change_1h_pct']:+.2f}%",
-            _metric_line("15m"), _metric_line("1h"), _metric_line("4h"),
-            f"Melhor defasagem observada: {lag_text} | corr. {lag_corr_text} ({lag.get('samples', 0)} pares)",
-            f"Confirmação de tendência: {hctx['agreement']} (xHYPE: {hctx['xhype_trend']})",
-        ]
-    else:
-        lines[6:6] = [f"HYPE Hyperliquid: indisponível — {hctx.get('reason', 'falha na consulta')}"]
-
-    # Histórico persistente das métricas, sem interferir nos gatilhos da estratégia.
-    history = get_context_summary(24)
-    readings = int(history.get('readings') or 0)
-    if readings:
-        def _avg_label(key, suffix=''):
-            value = history.get(key)
-            return f"{value:+.3f}{suffix}" if value is not None else 'n/d'
-        lines += [
-            '', f"📚 Histórico HYPE/xHYPE (últimas 24h): {readings} leituras",
-            f"Médias históricas — corr. 15m {_avg_label('avg_corr_15m')} | 1h {_avg_label('avg_corr_1h')} | 4h {_avg_label('avg_corr_4h')}",
-            f"Beta médio — 1h {_avg_label('avg_beta_1h', 'x')} | 4h {_avg_label('avg_beta_4h', 'x')} (referência teórica: 3,00x)",
-            f"Contexto nas leituras: {int(history.get('aligned') or 0)} alinhadas | {int(history.get('divergences') or 0)} divergências | {int(history.get('unconfirmed') or 0)} sem confirmação",
-        ]
-    else:
-        lines += ['', '📚 Histórico HYPE/xHYPE: coletando leituras; resumo de 24h ainda indisponível.']
-
-    if positions:
-        for p in positions:
-            upnl = (price - float(p['entry'])) * float(p['quantity'])
-            lines.append(f"• #{p['id']} entrada ${p['entry']:.8f} | agora ${price:.8f} | stop ${p['stop']:.8f} | alvo ${p['target']:.8f} | P&L aberto {_pnl_label(upnl)}")
-    else: lines.append('Nenhuma posição aberta no momento.')
-    lines += ['', f"P&L não realizado total: {_pnl_label(floating)}",
-        f"Operações iniciadas hoje: {counts['daily']}/{settings.daily_trade_limit}",
-        f"Operações iniciadas nesta semana: {counts['weekly']}/{settings.weekly_trade_limit}",
-        f"Operações encerradas hoje: {today_closed['total_closed']} | resultado realizado: {_pnl_label(today_closed['realized_pnl'])}",
-        '', 'Análise informativa da simulação. Nenhuma transação real foi enviada.']
+    for t in open_items:
+        lines.append(f"• #{t['id']} {t['side']} {t['quantity']:.6f} xHYPE | entrada ${t['entry']:.8f} | stop ${t['stop']:.8f} | alvo ${t['target']:.8f}")
+    lines += [f"Operações iniciadas hoje: {counts_since('day')}/{settings.daily_trade_limit}",
+              f"Operações iniciadas na semana: {counts_since('week')}/{settings.weekly_trade_limit}"]
+    hctx = snap.get('hyperliquid', {'available': False})
+    if hctx.get('available'):
+        lines += ['', f"HYPE (contexto): ${hctx['price']:.6f} | tendência {hctx['trend']} | variação 1h {hctx['change_1h_pct']:+.2f}%"]
+        for label in ('15m', '1h', '4h'):
+            m = hctx.get('correlations', {}).get(label, {})
+            corr = m.get('correlation'); beta = m.get('beta')
+            lines.append(f"{label}: corr. {corr:+.3f}" if corr is not None else f"{label}: corr. n/d")
+            if beta is not None: lines[-1] += f" | beta {beta:+.2f}x | {m.get('samples', 0)} pares"
+        lag = hctx.get('lag', {})
+        lines.append(f"Defasagem: {lag.get('lag_candles')} candles | corr. {lag.get('correlation')}")
+        lines.append(f"Alinhamento: {hctx.get('agreement')} (xHYPE {hctx.get('xhype_trend')})")
+    hist = get_context_summary(24)
+    if int(hist.get('readings') or 0):
+        lines += ['', f"Histórico 24h HYPE/xHYPE: {int(hist.get('readings') or 0)} leituras | corr média 15m {hist.get('avg_corr_15m')} | 1h {hist.get('avg_corr_1h')} | 4h {hist.get('avg_corr_4h')}"]
+    lines.append('Simulação spot: nenhuma ordem real enviada; não há short, empréstimo ou alavancagem.')
     send('\n'.join(lines))
     mark_hourly_report_sent(report_hour)
-    logging.info('Relatório horário %s enviado ao Telegram.', report_hour)
+
 
 def send_daily_report_if_due():
     now = datetime.now(SAO_PAULO)
-    if now.hour < 21: return
+    if not latest_snapshot or now.hour < 21:
+        return
     date = now.date().isoformat()
-    if daily_report_already_sent(date): return
-    stats = get_daily_report(date)
-    total, wins, losses, pnl = stats['total_closed'], stats['wins'], stats['losses'], stats['realized_pnl']
+    if daily_report_already_sent(date):
+        return
+    pf = performance(latest_snapshot['price'] if latest_snapshot else 0.0)
+    total = pf['closed']; wins = pf['wins']; losses = pf['losses']
     win_rate = wins / total * 100 if total else 0.0
-    open_xhype = len(_xhype_positions())
-    send(f"📊 RELATÓRIO DIÁRIO — {now.strftime('%d/%m/%Y')}\nDomBot | xHYPE | Simulação\n\nOperações encerradas: {total}\nPositivas: {wins} | Negativas: {losses}\nTaxa de acerto: {win_rate:.1f}%\nResultado realizado: {_pnl_label(pnl)}\nPosições abertas xHYPE: {open_xhype}/{settings.max_positions}\n\nLimite de entradas: {settings.daily_trade_limit}/dia e {settings.weekly_trade_limit}/semana.\nLimite de posições simultâneas: {settings.max_positions} xHYPE.\nSomente simulação; nenhuma transação real enviada.")
+    pnl = pf['realized_pnl']
+    send(f"📊 RELATÓRIO DIÁRIO — {now.strftime('%d/%m/%Y')}\nDomBot | xHYPE | PAPER spot\n\nOperações encerradas: {total}\nPositivas: {wins} | Negativas: {losses}\nTaxa de acerto: {win_rate:.1f}%\nResultado realizado acumulado: {_pnl_label(pnl)}\nPatrimônio simulado: US${pf['equity']:.2f}\nSaldo xHYPE: {pf['xhype_free']:.8f}\nCaixa simulado: US${pf['cash_free']:.2f}\nOperações abertas: {pf['open_count']}/{settings.max_positions}\nLimite por operação: {settings.max_allocation_pct:.0%} do patrimônio\nNenhuma transação real enviada.")
     mark_daily_report_sent(date)
 
 def cycle():
     global latest_snapshot
-    logging.info('Iniciando ciclo paper exclusivo de xHYPE.')
+    logging.info('Ciclo PAPER spot xHYPE iniciado.')
     candles = get_candles('xHYPE', settings.xhype_mint)
-    logging.info('xHYPE: %s candles recebidos.', len(candles))
-    balance = get_wallet_token_balance()
     price = candles[-2]['close']
-    equity = balance * price
-    logging.info('Saldo xHYPE: %.8f | preço ref.: $%.8f | patrimônio-base: $%.2f', balance, price, equity)
-    market_data = {'xHYPE': candles}
-    hype_context = {"available": False, "reason": "Consulta ainda não realizada."}
+    wallet_balance = get_wallet_token_balance()
+    initialize_portfolio(wallet_balance, price)  # INSERT OR IGNORE: nunca redefine carteira existente
+    closed = close_triggered(candles[-2])
+    for item in closed:
+        send(f"📕 PAPER {item['side']} ENCERRADO #{item['id']} — {item['reason']}\nSaída: ${item['exit']:.8f}\nResultado: {_pnl_label(item['pnl'])}")
+
+    pf = portfolio_snapshot(price)
+    equity = pf['equity']
+    buy_signal, buy_diag = evaluate('xHYPE', candles, equity, max(equity, 0.0))
+    sell_signal, sell_diag = evaluate_sell(candles)
+
+    # Prioriza uma saída vendedora em tendência de baixa; compra apenas quando
+    # o sinal comprador original está confirmado. HYPE permanece contextual.
+    action_signal = (sell_signal if pf['xhype_free'] > 0 else None) or (buy_signal if pf['cash_free'] > 0 else None)
+    diagnostics = sell_diag if sell_signal else buy_diag
+    counts_day, counts_week = counts_since('day'), counts_since('week')
+    current_open = open_trades()
+    open_count = len(current_open)
+    if action_signal and current_open and any(t['side'] != action_signal['side'] for t in current_open):
+        send('ℹ️ Novo sinal aguardando: há operação aberta no sentido oposto; o DomBot evita misturar posições compradas e vendas em aberto.')
+        action_signal = None
+    if action_signal and not has_trade(action_signal['side'], action_signal['candle_time']):
+        if counts_day >= settings.daily_trade_limit or counts_week >= settings.weekly_trade_limit:
+            send(f"⛔ Sinal {action_signal['side']} ignorado: limite diário/semanal atingido ({counts_day}/{settings.daily_trade_limit}; {counts_week}/{settings.weekly_trade_limit}).")
+        elif open_count >= settings.max_positions:
+            send(f"ℹ️ Sinal {action_signal['side']} ignorado: limite de {settings.max_positions} operações abertas atingido.")
+        else:
+            stop_distance = abs(action_signal['entry'] - action_signal['stop'])
+            risk_budget = equity * settings.risk_pct
+            allocation_budget = equity * settings.max_allocation_pct
+            risk_limited_qty = risk_budget / stop_distance if stop_distance > 0 else 0
+            allocation_qty = allocation_budget / price if price > 0 else 0
+            if action_signal['side'] == 'SELL':
+                max_qty = pf['xhype_free']
+            else:
+                max_qty = pf['cash_free'] / price if price > 0 else 0
+            action_signal['quantity'] = min(risk_limited_qty, allocation_qty, max_qty)
+            action_signal['notional'] = action_signal['quantity'] * price
+            action_signal['risk'] = action_signal['quantity'] * stop_distance
+            if action_signal['quantity'] <= 0:
+                send(f"ℹ️ Sinal {action_signal['side']} confirmado, mas sem saldo livre adequado. xHYPE livre: {pf['xhype_free']:.8f}; caixa: US${pf['cash_free']:.2f}.")
+            else:
+                trade_id, error = open_trade(action_signal)
+                if error:
+                    send(f"⚠️ Sinal paper não executado: {error}")
+                elif trade_id:
+                    send(f"🧪 NOVA OPERAÇÃO PAPER #{trade_id} — {action_signal['side']} xHYPE\nEstratégia: {action_signal['kind']}\nPreço: ${action_signal['entry']:.8f}\nQuantidade: {action_signal['quantity']:.8f} xHYPE\nValor: US${action_signal['notional']:.2f} (máx. {settings.max_allocation_pct:.0%} do patrimônio)\nStop: ${action_signal['stop']:.8f}\nAlvo: ${action_signal['target']:.8f}\nRisco estimado: US${action_signal['risk']:.2f} ({settings.risk_pct:.1%} do patrimônio)\nR:R: {action_signal['rr']:.2f}:1\nSomente simulação; nenhuma ordem real enviada.")
+    pf = portfolio_snapshot(price)
     try:
         hype_candles = get_hype_candles()
-        logging.info("HYPE Hyperliquid: %s candles recebidos.", len(hype_candles))
         hype_context = _hyperliquid_context(candles, hype_candles)
     except Exception as exc:
-        logging.warning("Não foi possível obter contexto HYPE: %s", type(exc).__name__)
-        hype_context = {"available": False, "reason": f"consulta falhou ({type(exc).__name__})"}
+        logging.warning('Contexto HYPE indisponível: %s', type(exc).__name__)
+        hype_context = {'available': False, 'reason': type(exc).__name__}
     try:
-        if record_context(hype_context, xhype_price=price):
-            logging.info("Histórico HYPE/xHYPE atualizado no SQLite.")
+        record_context(hype_context, xhype_price=price)
     except Exception:
-        # A gravação analítica nunca deve interromper o ciclo paper principal.
-        logging.exception("Falha ao gravar histórico analítico HYPE/xHYPE.")
-    manage_paper_positions(market_data)
-    positions = _xhype_positions()
-    committed = sum(float(p['entry']) * float(p['quantity']) for p in positions)
-    available = max(0.0, equity - committed)
-    signal, diagnostics = evaluate('xHYPE', candles, equity, available)
-    counts = get_trade_counts()
-    if signal and not has_signal('xHYPE', signal['candle_time']):
-        if counts['daily'] >= settings.daily_trade_limit or counts['weekly'] >= settings.weekly_trade_limit:
-            send(f"⛔ Nova entrada bloqueada pelo limite de operações: hoje {counts['daily']}/{settings.daily_trade_limit}; semana {counts['weekly']}/{settings.weekly_trade_limit}.")
-        elif len(positions) >= settings.max_positions:
-            send('ℹ️ Sinal ignorado: limite de posições simultâneas atingido.')
-        elif available <= 0:
-            send('ℹ️ Sinal ignorado: patrimônio xHYPE já comprometido nas posições paper.')
-        else:
-            row_id = add_signal(signal)
-            send(f"🧪 NOVO SINAL PAPER #{row_id} — xHYPE\nEstratégia: {signal['kind']}\nPatrimônio-base: ${equity:.2f}\nEntrada: ${signal['entry']:.8f}\nStop: ${signal['stop']:.8f}\nAlvo: ${signal['target']:.8f}\nPosição: ${signal['notional']:.2f}\nRisco: ${signal['risk']:.2f} ({settings.risk_pct:.1%})\nR:R: {signal['rr']:.2f}:1\nNenhuma ordem real enviada.")
-    latest_snapshot = {'price': price, 'balance': balance, 'equity': equity, 'trend': _trend(candles), 'signal': signal, 'diagnostics': diagnostics, 'hyperliquid': hype_context}
+        logging.exception('Falha ao gravar histórico analítico HYPE/xHYPE.')
+    latest_snapshot = {'price': price, 'balance': wallet_balance, 'equity': pf['equity'],
+                       'trend': _trend(candles), 'signal': action_signal,
+                       'action_signal': action_signal, 'diagnostics': diagnostics,
+                       'hyperliquid': hype_context, 'portfolio': pf}
     send_hourly_report_if_due()
     send_daily_report_if_due()
-    logging.info('Ciclo xHYPE concluído.')
-
-# --- Atendimento informativo pelo Telegram (somente chat autorizado) ---
-_telegram_update_offset = 0
-_telegram_last_poll = 0.0
-
-
-def _telegram_answer(text):
-    """Responde perguntas informativas; nunca cria/fecha posições."""
-    q = (text or '').strip().lower()
-    snap = latest_snapshot or {}
-    positions = _xhype_positions()
-
-    if not q or q in ('/start', '/ajuda', '/help', 'ajuda', 'menu', '/menu') or 'o que voce pode' in q or 'o que você pode' in q:
-        return (
-            '🤖 *DomBot — consultas disponíveis*\n\n'
-            'Você pode perguntar em linguagem natural ou usar:\n'
-            '• /status — resumo do bot e mercado\n'
-            '• /preco — preço e patrimônio xHYPE\n'
-            '• /saldo — saldo xHYPE da carteira (somente leitura)\n'
-            '• /posicoes — posições paper abertas\n'
-            '• /analise — indicadores e condições dos gatilhos\n'
-            '• /hype — contexto do HYPE na Hyperliquid\n'
-            '• /correlacao — correlação e sensibilidade 15m/1h/4h\n'
-            '• /historico — resumo das métricas nas últimas 24h\n'
-            '• /ajuda — esta mensagem\n\n'
-            'Exemplos: “qual o preço do xHYPE?”, “como está o RSI?”, “tem posição aberta?”\n'
-            'Somente informações. O bot não executa ordens reais.'
-        )
-
-    wants_positions = any(k in q for k in ('/posicoes', '/posições', 'posicao', 'posição', 'posicoes', 'posições', 'ordens abertas'))
-    wants_balance = any(k in q for k in ('/saldo', 'saldo', 'quantos xhype', 'quantidade de xhype'))
-    wants_corr = any(k in q for k in ('/correlacao', '/correlação', 'correlacao', 'correlação', 'beta', 'sensibilidade', 'defasagem'))
-    wants_history = any(k in q for k in ('/historico', '/histórico', 'historico', 'histórico', 'ultimas 24', 'últimas 24'))
-    wants_hype = any(k in q for k in ('/hype', 'hyperliquid', 'preço do hype', 'preco do hype', 'hype agora'))
-    wants_analysis = any(k in q for k in ('/analise', '/análise', 'analise', 'análise', 'rsi', 'atr', 'gatilho', 'gatilhos', 'tendencia', 'tendência', 'sinal'))
-    wants_price = any(k in q for k in ('/preco', '/preço', 'preco', 'preço', 'cotacao', 'cotação', 'patrimonio', 'patrimônio', 'equity'))
-    wants_status = any(k in q for k in ('/status', 'status', 'como está', 'como esta', 'resumo'))
-
-    if not snap:
-        return 'Ainda não tenho uma leitura de mercado nesta execução. Aguarde o próximo ciclo de 15 minutos e pergunte novamente. Use /ajuda para ver as consultas.'
-
-    if wants_positions:
-        if not positions:
-            return f'📂 *Posições paper xHYPE*\nNenhuma posição aberta.\nLimite simultâneo: {settings.max_positions}.\nNenhuma ordem real foi enviada.'
-        lines = [f'📂 *Posições paper xHYPE: {len(positions)}/{settings.max_positions}*']
-        for p in positions:
-            lines.append(f"#{p['id']} | {p['kind']} | entrada ${float(p['entry']):.8f} | stop ${float(p['stop']):.8f} | alvo ${float(p['target']):.8f} | quantidade {float(p['quantity']):.6f}")
-        return '\n'.join(lines) + '\n\nSomente simulação.'
-
-    if wants_history:
-        h = get_context_summary(24)
-        if not int(h.get('readings') or 0):
-            return '📚 Ainda não há leituras suficientes no histórico das últimas 24h.'
-        def fmt(k, suffix=''):
-            v=h.get(k); return f'{v:+.3f}{suffix}' if v is not None else 'n/d'
-        return (f"📚 *Histórico HYPE/xHYPE — 24h*\nLeituras: {h['readings']}\n"
-                f"Correlação média: 15m {fmt('avg_corr_15m')} | 1h {fmt('avg_corr_1h')} | 4h {fmt('avg_corr_4h')}\n"
-                f"Beta médio: 1h {fmt('avg_beta_1h','x')} | 4h {fmt('avg_beta_4h','x')}\n"
-                f"Contexto: {int(h.get('aligned') or 0)} alinhadas | {int(h.get('divergences') or 0)} divergências | {int(h.get('unconfirmed') or 0)} sem confirmação.")
-
-    if wants_corr:
-        hctx=snap.get('hyperliquid') or {}
-        if not hctx.get('available'):
-            return 'Correlação indisponível no momento: ' + str(hctx.get('reason','sem dados HYPE'))
-        ms=hctx.get('correlations') or {}
-        out=['📈 *Correlação xHYPE × HYPE*']
-        for label in ('15m','1h','4h'):
-            m=ms.get(label) or {}
-            c=m.get('correlation'); b=m.get('beta')
-            out.append(f"{label}: corr. {c:+.3f}" if c is not None else f'{label}: corr. n/d')
-            out[-1] += f" | beta {b:+.2f}x" if b is not None else ' | beta n/d'
-            out[-1] += f" | {m.get('samples',0)} pares"
-        lag=hctx.get('lag') or {}
-        out.append(f"Defasagem: {lag.get('lag_candles')} candles | corr. {lag.get('correlation')}")
-        out.append('Beta é sensibilidade histórica, não alavancagem fixa. Métrica apenas informativa.')
-        return '\n'.join(out)
-
-    if wants_hype:
-        h=snap.get('hyperliquid') or {}
-        if not h.get('available'): return 'HYPE/Hyperliquid indisponível: '+str(h.get('reason','sem dados'))
-        return (f"🟣 *HYPE — Hyperliquid*\nPreço: ${h.get('price',0):.6f}\nTendência: {h.get('trend','n/d')}\n"
-                f"Variação 1h: {h.get('change_1h_pct',0):+.2f}%\nContexto conjunto: {h.get('agreement','n/d')}.")
-
-    if wants_analysis:
-        d=snap.get('diagnostics') or {}
-        lines=['🔎 *Análise técnica xHYPE*',f"Tendência: {snap.get('trend','n/d')}",
-               f"RSI(14): {d.get('rsi'):.1f}" if d.get('rsi') is not None else 'RSI: n/d',
-               f"ATR: ${d.get('atr',0):.8f} ({d.get('atr_pct',0):.2f}%)",
-               f"Volume atual/média: {d.get('volume_ratio'):.2f}x" if d.get('volume_ratio') is not None else 'Volume: n/d']
-        lines += [f"{'OK' if ok else 'PENDENTE'} — {name}" for name,ok in (d.get('checks') or {}).items()]
-        lines += ['Motivos: '+r for r in (d.get('reasons') or [])]
-        return '\n'.join(lines)
-
-    if wants_balance or wants_price or wants_status:
-        bal=float(snap.get('balance',0)); price=float(snap.get('price',0)); equity=float(snap.get('equity',bal*price))
-        if wants_balance and not (wants_price or wants_status):
-            return f'💰 *Saldo xHYPE (somente leitura)*\n{bal:.8f} xHYPE\nPreço de referência: ${price:.8f}\nPatrimônio-base: ${equity:.2f}'
-        return (f"📊 *DomBot — status xHYPE*\nModo: PAPER\nPreço: ${price:.8f}\nSaldo: {bal:.8f} xHYPE\n"
-                f"Patrimônio-base: ${equity:.2f}\nTendência: {snap.get('trend','n/d')}\n"
-                f"Posições abertas: {len(positions)}/{settings.max_positions}\n"
-                f"Sinal atual: {'sim' if snap.get('signal') else 'nenhum confirmado'}\nNenhuma transação real enviada.")
-
-    return 'Não entendi exatamente o que você quer consultar. Tente /ajuda ou pergunte sobre preço, saldo, posições, análise, HYPE, correlação ou histórico.'
-
-
-def poll_telegram_questions():
-    """Consulta mensagens novas do chat autorizado, sem interferir no ciclo paper."""
-    global _telegram_update_offset, _telegram_last_poll
-    if not settings.telegram_bot_token or not settings.telegram_chat_id:
-        return
-    now=time.monotonic()
-    if now-_telegram_last_poll < 4:
-        return
-    _telegram_last_poll=now
-    url=f'https://api.telegram.org/bot{settings.telegram_bot_token}/getUpdates'
-    try:
-        response=requests.get(url, params={'offset':_telegram_update_offset,'timeout':0,'allowed_updates':'["message"]'}, timeout=8)
-        response.raise_for_status()
-        payload=response.json()
-        if not payload.get('ok'):
-            logging.warning('Telegram getUpdates retornou resposta não OK.')
-            return
-        for update in payload.get('result',[]):
-            _telegram_update_offset=max(_telegram_update_offset,int(update.get('update_id',0))+1)
-            msg=update.get('message') or {}
-            chat=msg.get('chat') or {}
-            text_in=msg.get('text') or ''
-            # Restringe respostas ao chat_id configurado no Render.
-            if str(chat.get('id','')) != str(settings.telegram_chat_id) or not text_in:
-                continue
-            try:
-                send(_telegram_answer(text_in))
-            except Exception:
-                logging.exception('Falha ao responder pergunta no Telegram.')
-    except Exception as exc:
-        logging.warning('Consulta de mensagens Telegram falhou: %s', type(exc).__name__)
-
+    logging.info('Ciclo paper spot concluído: patrimônio US$%.2f.', pf['equity'])
 
 def main():
     if settings.mode != 'paper': raise SystemExit('Projeto exclusivamente paper: MODE deve permanecer paper.')
@@ -481,10 +318,9 @@ def main():
                 except Exception: logging.exception('Falha ao notificar erro.')
             next_cycle = time.monotonic() + settings.poll_minutes * 60
         try:
-            poll_telegram_questions()
             send_hourly_report_if_due()
             send_daily_report_if_due()
         except Exception: logging.exception('Falha ao enviar relatório periódico.')
-        time.sleep(5)
+        time.sleep(30)
 
 if __name__ == '__main__': main()
