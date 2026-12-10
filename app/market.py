@@ -132,23 +132,9 @@ def get_wallet_token_balance():
     return total
 
 
-def get_hype_candles():
-    """
-    Consulta candles públicos de 15 minutos do perp HYPE na Hyperliquid.
-    Fonte somente informativa: não consulta carteira nem envia ordens.
-    """
-    now_ms = int(time.time() * 1000)
-    payload = {
-        "type": "candleSnapshot",
-        "req": {
-            "coin": settings.hype_coin,
-            "interval": "15m",
-            "startTime": now_ms - settings.candle_limit * 15 * 60 * 1000,
-            "endTime": now_ms,
-        },
-    }
+def _hyperliquid_post(payload, attempts=3):
     last_error = None
-    for attempt in range(3):
+    for attempt in range(attempts):
         try:
             response = requests.post(
                 settings.hyperliquid_info_url,
@@ -157,36 +143,83 @@ def get_hype_candles():
                 timeout=20,
             )
             if response.status_code == 429 or response.status_code >= 500:
-                if attempt < 2:
+                if attempt < attempts - 1:
                     time.sleep(2 * (attempt + 1))
                     continue
             response.raise_for_status()
-            raw = response.json()
-            if not isinstance(raw, list):
-                raise RuntimeError("Resposta inesperada da Hyperliquid.")
-            candles = []
-            for item in raw:
-                try:
-                    candles.append({
-                        "time": int(item["t"]) // 1000,
-                        "open": float(item["o"]),
-                        "high": float(item["h"]),
-                        "low": float(item["l"]),
-                        "close": float(item["c"]),
-                        "volume": float(item.get("v", 0) or 0),
-                    })
-                except (KeyError, TypeError, ValueError):
-                    continue
-            candles.sort(key=lambda candle: candle["time"])
-            if len(candles) < 35:
-                raise RuntimeError(
-                    f"Hyperliquid: histórico insuficiente ({len(candles)} candles)."
-                )
-            return candles
-        except (requests.RequestException, ValueError, RuntimeError) as exc:
+            return response.json()
+        except (requests.RequestException, ValueError) as exc:
             last_error = exc
-            if attempt < 2:
+            if attempt < attempts - 1:
                 time.sleep(2 * (attempt + 1))
     raise RuntimeError(
-        f"Falha ao consultar HYPE na Hyperliquid: {type(last_error).__name__}"
+        f"Falha na API Hyperliquid: {type(last_error).__name__ if last_error else 'resposta inválida'}"
     )
+
+
+def resolve_hype_spot_coin():
+    """Resolve HYPE/USDC pelo spotMeta; não presume que o índice do par seja fixo."""
+    meta = _hyperliquid_post({"type": "spotMeta"})
+    tokens = meta.get("tokens") or []
+    universe = meta.get("universe") or []
+    try:
+        base_symbol, quote_symbol = settings.hype_spot_pair.split("/", 1)
+    except ValueError:
+        raise RuntimeError("HYPE_SPOT_PAIR inválido; use BASE/QUOTE, por exemplo HYPE/USDC.")
+    token_names = {int(token["index"]): str(token["name"]).upper()
+                   for token in tokens if "index" in token and "name" in token}
+    candidates = []
+    for pair in universe:
+        pair_tokens = pair.get("tokens") or []
+        if len(pair_tokens) != 2:
+            continue
+        try:
+            base, quote = int(pair_tokens[0]), int(pair_tokens[1])
+            pair_index = int(pair["index"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if token_names.get(base) == base_symbol and token_names.get(quote) == quote_symbol:
+            # HYPE/USDC costuma ser representado por @<índice do par>.
+            api_coin = str(pair.get("name") or f"@{pair_index}")
+            candidates.append((bool(pair.get("isCanonical")), pair_index, api_coin))
+    if not candidates:
+        raise RuntimeError(f"Par Spot {settings.hype_spot_pair} não encontrado no spotMeta da Hyperliquid.")
+    candidates.sort(reverse=True)
+    return candidates[0][2]
+
+
+def get_hype_spot_candles():
+    """Consulta candles de 15m do par HYPE/USDC Spot na Hyperliquid (somente leitura)."""
+    coin = resolve_hype_spot_coin()
+    now_ms = int(time.time() * 1000)
+    payload = {
+        "type": "candleSnapshot",
+        "req": {
+            "coin": coin,
+            "interval": "15m",
+            "startTime": now_ms - settings.candle_limit * 15 * 60 * 1000,
+            "endTime": now_ms,
+        },
+    }
+    raw = _hyperliquid_post(payload)
+    if not isinstance(raw, list):
+        raise RuntimeError("Resposta inesperada de candles HYPE Spot na Hyperliquid.")
+    candles = []
+    for item in raw:
+        try:
+            candles.append({
+                "time": int(item["t"]) // 1000,
+                "open": float(item["o"]),
+                "high": float(item["h"]),
+                "low": float(item["l"]),
+                "close": float(item["c"]),
+                "volume": float(item.get("v", 0) or 0),
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    candles.sort(key=lambda candle: candle["time"])
+    if len(candles) < 50:
+        raise RuntimeError(
+            f"Hyperliquid HYPE Spot: histórico insuficiente ({len(candles)} candles)."
+        )
+    return candles, coin

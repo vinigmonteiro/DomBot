@@ -36,7 +36,7 @@ class Settings:
     hyperliquid_info_url: str = os.getenv(
         "HYPERLIQUID_INFO_URL", "https://api.hyperliquid.xyz/info"
     ).strip()
-    hype_coin: str = os.getenv("HYPE_COIN", "HYPE").strip()
+    hype_spot_pair: str = os.getenv("HYPE_SPOT_PAIR", "HYPE/USDC").strip().upper()
 
     # Perfil paper agressivo: percentual do patrimônio em xHYPE.
     risk_pct: float = _float("RISK_PCT", 0.05)

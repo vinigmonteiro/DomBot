@@ -3,7 +3,7 @@ from datetime import datetime
 from statistics import mean
 from zoneinfo import ZoneInfo
 from .config import settings
-from .market import get_candles, get_wallet_token_balance, get_hype_candles
+from .market import get_candles, get_wallet_token_balance, get_hype_spot_candles
 from .strategy import evaluate, evaluate_sell
 from .storage import (daily_report_already_sent, mark_daily_report_sent,
     hourly_report_already_sent, mark_hourly_report_sent)
@@ -102,8 +102,41 @@ def _lag_analysis(xmap, hmap, max_lag=4):
     return {"correlation": corr, "lag_candles": lag, "samples": n}
 
 
-def _hyperliquid_context(xhype_candles, hype_candles):
-    """Analisa correlação, sensibilidade e defasagem em candles fechados."""
+def _market_indicators(candles):
+    """Indicadores básicos calculados apenas com candles fechados."""
+    data = candles[:-1]
+    if len(data) < 50:
+        return {"available": False}
+    closes = [c["close"] for c in data]
+    sma20, sma50 = mean(closes[-20:]), mean(closes[-50:])
+    changes = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+    gains = [max(v, 0.0) for v in changes[-14:]]
+    losses = [max(-v, 0.0) for v in changes[-14:]]
+    avg_gain, avg_loss = mean(gains), mean(losses)
+    rsi = 100.0 if avg_loss == 0 and avg_gain > 0 else (50.0 if avg_loss == 0 else 100 - 100 / (1 + avg_gain / avg_loss))
+    trs = []
+    for i in range(1, len(data)):
+        cur, prev = data[i], data[i - 1]
+        trs.append(max(cur["high"] - cur["low"], abs(cur["high"] - prev["close"]), abs(cur["low"] - prev["close"])))
+    atr = mean(trs[-14:]) if trs else 0.0
+    avg_volume = mean(c["volume"] for c in data[-21:-1])
+    volume_ratio = data[-1]["volume"] / avg_volume if avg_volume > 0 else None
+    if data[-1]["close"] > sma20 > sma50:
+        trend = "ALTA"
+    elif data[-1]["close"] < sma20 < sma50:
+        trend = "BAIXA"
+    else:
+        trend = "LATERAL / MISTA"
+    return {
+        "available": True, "price": data[-1]["close"], "trend": trend,
+        "sma20": sma20, "sma50": sma50, "rsi": rsi,
+        "atr": atr, "atr_pct": atr / data[-1]["close"] * 100 if data[-1]["close"] else 0,
+        "volume_ratio": volume_ratio,
+    }
+
+
+def _hyperliquid_context(xhype_candles, hype_candles, spot_coin="HYPE/USDC"):
+    """Analisa HYPE Spot, correlação e beta variável em candles fechados."""
     if not hype_candles or len(hype_candles) < 50:
         return {"available": False, "reason": "Histórico HYPE insuficiente."}
 
@@ -123,17 +156,12 @@ def _hyperliquid_context(xhype_candles, hype_candles):
         }
 
     lag = _lag_analysis(xmap, hmap)
-    closes = [c["close"] for c in hdata]
-    if len(closes) < 50:
-        return {"available": False, "reason": "Histórico HYPE insuficiente."}
-    sma20, sma50 = mean(closes[-20:]), mean(closes[-50:])
+    hype_indicators = _market_indicators(hype_candles)
+    if not hype_indicators.get("available"):
+        return {"available": False, "reason": "Indicadores HYPE Spot indisponíveis."}
+    bias = hype_indicators["trend"]
+    sma20, sma50 = hype_indicators["sma20"], hype_indicators["sma50"]
     last = hdata[-1]
-    if last["close"] > sma20 > sma50:
-        bias = "ALTA"
-    elif last["close"] < sma20 < sma50:
-        bias = "BAIXA"
-    else:
-        bias = "LATERAL / MISTA"
 
     xlast = xdata[-1]
     xcloses = [c["close"] for c in xdata]
@@ -155,8 +183,11 @@ def _hyperliquid_context(xhype_candles, hype_candles):
     change_1h = ((last["close"] / hdata[-5]["close"]) - 1) * 100
     primary = metrics["15m"]
     return {
-        "available": True, "price": last["close"], "trend": bias,
-        "sma20": sma20, "sma50": sma50, "change_1h_pct": change_1h,
+        "available": True, "source": "Hyperliquid Spot", "spot_coin": spot_coin,
+        "price": last["close"], "trend": bias,
+        "sma20": sma20, "sma50": sma50, "rsi": hype_indicators["rsi"],
+        "atr": hype_indicators["atr"], "atr_pct": hype_indicators["atr_pct"],
+        "volume_ratio": hype_indicators["volume_ratio"], "change_1h_pct": change_1h,
         # Compatibilidade com campos do relatório anterior.
         "correlation": primary["correlation"],
         "correlation_samples": primary["samples"],
@@ -201,7 +232,8 @@ def send_hourly_report_if_due():
               f"Operações iniciadas na semana: {counts_since('week')}/{settings.weekly_trade_limit}"]
     hctx = snap.get('hyperliquid', {'available': False})
     if hctx.get('available'):
-        lines += ['', f"HYPE (contexto): ${hctx['price']:.6f} | tendência {hctx['trend']} | variação 1h {hctx['change_1h_pct']:+.2f}%"]
+        lines += ['', f"HYPE Spot/USDC — Hyperliquid ({hctx.get('spot_coin', '@spot')}): ${hctx['price']:.6f} | tendência {hctx['trend']} | variação 1h {hctx['change_1h_pct']:+.2f}%",
+                  f"HYPE Spot: SMA20 ${hctx['sma20']:.6f} | SMA50 ${hctx['sma50']:.6f} | RSI {hctx['rsi']:.1f} | ATR {hctx['atr_pct']:.2f}% | volume {hctx['volume_ratio']:.2f}x" if hctx.get('volume_ratio') is not None else f"HYPE Spot: SMA20 ${hctx['sma20']:.6f} | SMA50 ${hctx['sma50']:.6f} | RSI {hctx['rsi']:.1f} | ATR {hctx['atr_pct']:.2f}% | volume n/d"]
         for label in ('15m', '1h', '4h'):
             m = hctx.get('correlations', {}).get(label, {})
             corr = m.get('correlation'); beta = m.get('beta')
@@ -209,11 +241,13 @@ def send_hourly_report_if_due():
             if beta is not None: lines[-1] += f" | beta {beta:+.2f}x | {m.get('samples', 0)} pares"
         lag = hctx.get('lag', {})
         lines.append(f"Defasagem: {lag.get('lag_candles')} candles | corr. {lag.get('correlation')}")
-        lines.append(f"Alinhamento: {hctx.get('agreement')} (xHYPE {hctx.get('xhype_trend')})")
+        lines.append(f"Alinhamento direcional: {hctx.get('agreement')} (xHYPE {hctx.get('xhype_trend')})")
+        lines.append("Beta observado: sensibilidade móvel do xHYPE ao HYPE Spot; variável, não fixado em 3x.")
+        lines.append(f"Filtro de compra HYPE: {snap.get('hype_buy_filter', 'indisponível')}")
     hist = get_context_summary(24)
     if int(hist.get('readings') or 0):
         lines += ['', f"Histórico 24h HYPE/xHYPE: {int(hist.get('readings') or 0)} leituras | corr média 15m {hist.get('avg_corr_15m')} | 1h {hist.get('avg_corr_1h')} | 4h {hist.get('avg_corr_4h')}"]
-    lines.append('Simulação spot: nenhuma ordem real enviada; não há short, empréstimo ou alavancagem.')
+    lines.append('Simulação PAPER: nenhuma ordem real enviada. A alavancagem do xHYPE é tratada como característica de mercado; o bot não toma empréstimo nem usa margem.')
     send('\n'.join(lines))
     mark_hourly_report_sent(report_hour)
 
@@ -248,13 +282,54 @@ def cycle():
     buy_signal, buy_diag = evaluate('xHYPE', candles, equity, max(equity, 0.0))
     sell_signal, sell_diag = evaluate_sell(candles)
 
-    # Prioriza uma saída vendedora em tendência de baixa; compra apenas quando
-    # o sinal comprador original está confirmado. HYPE permanece contextual.
-    action_signal = (sell_signal if pf['xhype_free'] > 0 else None) or (buy_signal if pf['cash_free'] > 0 else None)
-    diagnostics = sell_diag if sell_signal else buy_diag
+    # HYPE Spot é consultado antes de qualquer nova entrada. Se a referência
+    # estiver indisponível, compras ficam bloqueadas por segurança; saídas xHYPE
+    # continuam possíveis para reduzir inventário/risco.
+    try:
+        hype_candles, hype_spot_coin = get_hype_spot_candles()
+        hype_context = _hyperliquid_context(candles, hype_candles, hype_spot_coin)
+    except Exception as exc:
+        logging.warning('HYPE Spot indisponível: %s', type(exc).__name__)
+        hype_context = {'available': False, 'reason': type(exc).__name__}
+
+    hype_buy_filter = 'BLOQUEADO — HYPE Spot indisponível; sem confirmação direcional.'
+    buy_allowed = False
+    if hype_context.get('available'):
+        hype_trend = hype_context.get('trend')
+        if hype_trend == 'BAIXA':
+            hype_buy_filter = 'BLOQUEADO — HYPE Spot em tendência de baixa.'
+        elif hype_trend == 'ALTA':
+            # Quando xHYPE não confirma tendência de alta, exige confirmação
+            # reforçada: volume >=1.5x e RSI acima de 50 no próprio xHYPE.
+            x_rsi = buy_diag.get('rsi')
+            x_volume = buy_diag.get('volume_ratio')
+            xhype_trend = hype_context.get('xhype_trend')
+            if xhype_trend == 'ALTA':
+                buy_allowed = True
+                hype_buy_filter = 'LIBERADO — HYPE Spot em alta e xHYPE alinhado.'
+            elif x_rsi is not None and x_rsi > 50 and x_volume is not None and x_volume >= 1.5:
+                buy_allowed = True
+                hype_buy_filter = 'LIBERADO COM CONFIRMAÇÃO REFORÇADA — HYPE Spot em alta; xHYPE divergente, RSI>50 e volume>=1.5x.'
+            else:
+                hype_buy_filter = 'AGUARDANDO — HYPE Spot em alta, mas xHYPE divergente; exige RSI>50 e volume>=1.5x.'
+        else:
+            x_rsi = buy_diag.get('rsi')
+            x_volume = buy_diag.get('volume_ratio')
+            if x_rsi is not None and x_rsi > 50 and x_volume is not None and x_volume >= 1.5:
+                buy_allowed = True
+                hype_buy_filter = 'LIBERADO COM CONFIRMAÇÃO REFORÇADA — HYPE Spot lateral; RSI>50 e volume>=1.5x no xHYPE.'
+            else:
+                hype_buy_filter = 'AGUARDANDO — HYPE Spot lateral/misto; exige RSI>50 e volume>=1.5x no xHYPE.'
+
+    # Venda simulada continua baseada nos gatilhos próprios do xHYPE; o HYPE
+    # é filtro direcional de novas compras, não impede redução de inventário.
+    action_signal = (sell_signal if pf['xhype_free'] > 0 else None) or (buy_signal if pf['cash_free'] > 0 and buy_allowed else None)
+    diagnostics = sell_diag if action_signal and action_signal.get('side') == 'SELL' else buy_diag
     counts_day, counts_week = counts_since('day'), counts_since('week')
     current_open = open_trades()
     open_count = len(current_open)
+    if buy_signal and pf['cash_free'] > 0 and not buy_allowed:
+        diagnostics.setdefault('warnings', []).append(hype_buy_filter)
     if action_signal and current_open and any(t['side'] != action_signal['side'] for t in current_open):
         send('ℹ️ Novo sinal aguardando: há operação aberta no sentido oposto; o DomBot evita misturar posições compradas e vendas em aberto.')
         action_signal = None
@@ -271,18 +346,17 @@ def cycle():
             action_signal = None
         elif counts_day >= settings.daily_trade_limit or counts_week >= settings.weekly_trade_limit:
             send(f"⛔ Sinal {action_signal['side']} ignorado: limite diário/semanal atingido ({counts_day}/{settings.daily_trade_limit}; {counts_week}/{settings.weekly_trade_limit}).")
+            action_signal = None
         elif open_count >= settings.max_positions:
             send(f"ℹ️ Sinal {action_signal['side']} ignorado: limite de {settings.max_positions} operações abertas atingido.")
+            action_signal = None
         else:
             stop_distance = abs(action_signal['entry'] - action_signal['stop'])
             risk_budget = equity * settings.risk_pct
             allocation_budget = equity * settings.max_allocation_pct
             risk_limited_qty = risk_budget / stop_distance if stop_distance > 0 else 0
             allocation_qty = allocation_budget / price if price > 0 else 0
-            if action_signal['side'] == 'SELL':
-                max_qty = pf['xhype_free']
-            else:
-                max_qty = pf['cash_free'] / price if price > 0 else 0
+            max_qty = pf['xhype_free'] if action_signal['side'] == 'SELL' else (pf['cash_free'] / price if price > 0 else 0)
             action_signal['quantity'] = min(risk_limited_qty, allocation_qty, max_qty)
             action_signal['notional'] = action_signal['quantity'] * price
             action_signal['risk'] = action_signal['quantity'] * stop_distance
@@ -296,19 +370,14 @@ def cycle():
                     send(f"🧪 NOVA OPERAÇÃO PAPER #{trade_id} — {action_signal['side']} xHYPE\nEstratégia: {action_signal['kind']}\nPreço: ${action_signal['entry']:.8f}\nQuantidade: {action_signal['quantity']:.8f} xHYPE\nValor: US${action_signal['notional']:.2f} (máx. {settings.max_allocation_pct:.0%} do patrimônio)\nStop: ${action_signal['stop']:.8f}\nAlvo: ${action_signal['target']:.8f}\nRisco estimado: US${action_signal['risk']:.2f} ({settings.risk_pct:.1%} do patrimônio)\nR:R: {action_signal['rr']:.2f}:1\nSomente simulação; nenhuma ordem real enviada.")
     pf = portfolio_snapshot(price)
     try:
-        hype_candles = get_hype_candles()
-        hype_context = _hyperliquid_context(candles, hype_candles)
-    except Exception as exc:
-        logging.warning('Contexto HYPE indisponível: %s', type(exc).__name__)
-        hype_context = {'available': False, 'reason': type(exc).__name__}
-    try:
         record_context(hype_context, xhype_price=price)
     except Exception:
-        logging.exception('Falha ao gravar histórico analítico HYPE/xHYPE.')
+        logging.exception('Falha ao gravar histórico analítico HYPE Spot/xHYPE.')
     latest_snapshot = {'price': price, 'balance': wallet_balance, 'equity': pf['equity'],
                        'trend': _trend(candles), 'signal': action_signal,
                        'action_signal': action_signal, 'diagnostics': diagnostics,
-                       'hyperliquid': hype_context, 'portfolio': pf}
+                       'hyperliquid': hype_context, 'hype_buy_filter': hype_buy_filter,
+                       'portfolio': pf}
     send_hourly_report_if_due()
     send_daily_report_if_due()
     logging.info('Ciclo paper spot concluído: patrimônio US$%.2f.', pf['equity'])
