@@ -26,7 +26,7 @@ SAO_PAULO = ZoneInfo("America/Sao_Paulo")
 
 
 def _xhype_positions():
-    return [p for p in open_positions() if p.get("symbol") == "xHYPE"]
+    return [p for p in open_positions() if p["symbol"] == "xHYPE"]
 
 
 def manage_paper_positions(market_data):
