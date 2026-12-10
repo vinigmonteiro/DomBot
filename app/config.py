@@ -49,6 +49,17 @@ class Settings:
     min_rr: float = _float("MIN_RR", 2.5)
     max_rr: float = _float("MAX_RR", 3.0)
     stop_atr_multiple: float = _float("STOP_ATR_MULTIPLE", 2.0)
+    min_signal_score: float = min(100.0, max(0.0, _float("MIN_SIGNAL_SCORE", 65.0)))
+    atr_reduce_threshold_pct: float = _float("ATR_REDUCE_THRESHOLD_PCT", 1.5)
+    atr_high_threshold_pct: float = _float("ATR_HIGH_THRESHOLD_PCT", 3.0)
+    atr_block_threshold_pct: float = _float("ATR_BLOCK_THRESHOLD_PCT", 5.0)
+    trailing_stop_enabled: bool = os.getenv("TRAILING_STOP_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+    trailing_stop_atr_multiple: float = _float("TRAILING_STOP_ATR_MULTIPLE", 2.0)
+    max_candle_age_minutes: int = _int("MAX_CANDLE_AGE_MINUTES", 35)
+    max_xhype_jump_pct: float = _float("MAX_XHYPE_JUMP_PCT", 18.0)
+    max_hype_jump_pct: float = _float("MAX_HYPE_JUMP_PCT", 10.0)
+    simulated_fee_bps: float = _float("BACKTEST_FEE_BPS", 10.0)
+    simulated_slippage_bps: float = _float("BACKTEST_SLIPPAGE_BPS", 5.0)
     # Preferência operacional: no mínimo 5 posições simultâneas.
     # Evita que um MAX_POSITIONS antigo no Render (ex.: 2) reduza o limite.
     max_positions: int = max(5, _int("MAX_POSITIONS", 5))

@@ -4,12 +4,13 @@ from statistics import mean
 from zoneinfo import ZoneInfo
 from .config import settings
 from .market import get_candles, get_wallet_token_balance, get_hype_spot_candles
+from .quality import validate_candles, adaptive_risk, confirmation_score
 from .strategy import evaluate, evaluate_sell
 from .storage import (daily_report_already_sent, mark_daily_report_sent,
     hourly_report_already_sent, mark_hourly_report_sent)
 from .paper_portfolio import (initialize as initialize_portfolio, snapshot as portfolio_snapshot,
     open_trades, counts_since, has_trade, open_trade, close_triggered, performance,
-    realized_losses_since)
+    realized_losses_since, update_trailing_stops, record_equity_snapshot, is_initialized)
 
 from .telegram import send
 from .analytics_history import record_context, get_context_summary
@@ -220,6 +221,8 @@ def send_hourly_report_if_due():
         f"RSI(14): {snap['diagnostics'].get('rsi'):.1f}" if snap['diagnostics'].get('rsi') is not None else 'RSI(14): indisponível',
         f"ATR: ${snap['diagnostics'].get('atr', 0):.8f} ({snap['diagnostics'].get('atr_pct', 0):.2f}%)",
         f"Volume: {snap['diagnostics'].get('volume_ratio'):.2f}x média" if snap['diagnostics'].get('volume_ratio') is not None else 'Volume: indisponível',
+        f"Score de confirmação: {snap.get('buy_score', 0):.1f}/100 (mínimo {settings.min_signal_score:.0f})",
+        f"Ajuste adaptativo de risco: {snap.get('risk_factor', 0):.0%} | {snap.get('risk_message', 'n/d')}",
         'Gatilhos:',
         *[f"• {'OK' if ok else 'PENDENTE'} — {name}" for name, ok in snap['diagnostics'].get('checks', {}).items()],
         *[f"⚠️ {w}" for w in snap['diagnostics'].get('warnings', [])],
@@ -244,9 +247,26 @@ def send_hourly_report_if_due():
         lines.append(f"Alinhamento direcional: {hctx.get('agreement')} (xHYPE {hctx.get('xhype_trend')})")
         lines.append("Beta observado: sensibilidade móvel do xHYPE ao HYPE Spot; variável, não fixado em 3x.")
         lines.append(f"Filtro de compra HYPE: {snap.get('hype_buy_filter', 'indisponível')}")
+    perf = performance(snap['price'])
+    daily_loss = realized_losses_since('day')
+    weekly_loss = realized_losses_since('week')
+    daily_cap = pf['equity'] * settings.daily_loss_limit_pct
+    weekly_cap = pf['equity'] * settings.weekly_loss_limit_pct
+    lines += ['', 'GESTÃO DE RISCO E DESEMPENHO',
+        f"Risco máximo/operação: {settings.risk_pct:.1%} | exposição máxima: {settings.max_allocation_pct:.0%}",
+        f"Perda realizada hoje: US${daily_loss:.2f}/US${daily_cap:.2f}",
+        f"Perda realizada semana: US${weekly_loss:.2f}/US${weekly_cap:.2f}",
+        f"P&L realizado acumulado: {_pnl_label(perf['realized_pnl'])}",
+        f"P&L potencial das operações abertas: {_pnl_label(perf.get('unrealized_pnl', 0))}",
+        f"Taxa de acerto: {perf.get('win_rate_pct', 0):.1f}% | Profit factor: {perf.get('profit_factor', 0):.2f}",
+        f"Drawdown atual/máximo observado: {pf.get('drawdown_pct', 0):.2f}% / {perf.get('max_drawdown_pct', 0):.2f}%"]
+    lines += [f"Score de confirmação: {snap.get('buy_score', 0):.1f}/100 | componentes: " + ', '.join(f"{k} {v:.0f}" for k, v in snap.get('score_parts', {}).items())]
+    for warning in snap.get('data_warnings', []):
+        lines.append(f"⚠️ Qualidade dos dados: {warning}")
     hist = get_context_summary(24)
     if int(hist.get('readings') or 0):
-        lines += ['', f"Histórico 24h HYPE/xHYPE: {int(hist.get('readings') or 0)} leituras | corr média 15m {hist.get('avg_corr_15m')} | 1h {hist.get('avg_corr_1h')} | 4h {hist.get('avg_corr_4h')}"]
+        lines += ['', f"Histórico 24h HYPE/xHYPE: {int(hist.get('readings') or 0)} leituras | corr média 15m {hist.get('avg_corr_15m')} | 1h {hist.get('avg_corr_1h')} | 4h {hist.get('avg_corr_4h')}",
+                  f"Beta médio 24h: 1h {hist.get('avg_beta_1h')} | 4h {hist.get('avg_beta_4h')} | alinhados {int(hist.get('aligned') or 0)} | divergências {int(hist.get('divergences') or 0)} | sem confirmação {int(hist.get('unconfirmed') or 0)}"]
     lines.append('Simulação PAPER: nenhuma ordem real enviada. A alavancagem do xHYPE é tratada como característica de mercado; o bot não toma empréstimo nem usa margem.')
     send('\n'.join(lines))
     mark_hourly_report_sent(report_hour)
@@ -270,9 +290,18 @@ def cycle():
     global latest_snapshot
     logging.info('Ciclo PAPER spot xHYPE iniciado.')
     candles = get_candles('xHYPE', settings.xhype_mint)
+    x_quality = validate_candles(candles, 'xHYPE')
+    if not x_quality['ok']:
+        message = '⛔ Dados xHYPE inconsistentes; ciclo suspenso sem abrir/fechar operações: ' + ' | '.join(x_quality['errors'])
+        logging.error(message)
+        send(message)
+        return
     price = candles[-2]['close']
-    wallet_balance = get_wallet_token_balance()
-    initialize_portfolio(wallet_balance, price)  # INSERT OR IGNORE: nunca redefine carteira existente
+    if not is_initialized():
+        wallet_balance = get_wallet_token_balance()
+        initialize_portfolio(wallet_balance, price)  # snapshot on-chain somente uma vez
+    else:
+        wallet_balance = None  # não consulta nem sincroniza carteira real após a inicialização
     closed = close_triggered(candles[-2])
     for item in closed:
         send(f"📕 PAPER {item['side']} ENCERRADO #{item['id']} — {item['reason']}\nSaída: ${item['exit']:.8f}\nResultado: {_pnl_label(item['pnl'])}")
@@ -281,20 +310,27 @@ def cycle():
     equity = pf['equity']
     buy_signal, buy_diag = evaluate('xHYPE', candles, equity, max(equity, 0.0))
     sell_signal, sell_diag = evaluate_sell(candles)
+    trailing_changes = update_trailing_stops(candles[-2], float(buy_diag.get('atr') or 0.0))
+    for change in trailing_changes:
+        send(f"🔒 PAPER trailing stop atualizado #{change['id']} {change['side']}: ${change['old_stop']:.8f} → ${change['new_stop']:.8f}")
 
     # HYPE Spot é consultado antes de qualquer nova entrada. Se a referência
     # estiver indisponível, compras ficam bloqueadas por segurança; saídas xHYPE
     # continuam possíveis para reduzir inventário/risco.
     try:
         hype_candles, hype_spot_coin = get_hype_spot_candles()
+        h_quality = validate_candles(hype_candles, 'HYPE Spot')
+        if not h_quality['ok']:
+            raise RuntimeError('; '.join(h_quality['errors']))
         hype_context = _hyperliquid_context(candles, hype_candles, hype_spot_coin)
+        hype_context['data_warnings'] = h_quality.get('warnings', [])
     except Exception as exc:
         logging.warning('HYPE Spot indisponível: %s', type(exc).__name__)
         hype_context = {'available': False, 'reason': type(exc).__name__}
 
     hype_buy_filter = 'BLOQUEADO — HYPE Spot indisponível; sem confirmação direcional.'
     buy_allowed = False
-    if hype_context.get('available'):
+    if hype_context.get('available') and not x_quality.get('buy_blocked') and not any('volume do último candle fechado é zero' in w for w in (hype_context.get('data_warnings') or [])):
         hype_trend = hype_context.get('trend')
         if hype_trend == 'BAIXA':
             hype_buy_filter = 'BLOQUEADO — HYPE Spot em tendência de baixa.'
@@ -321,15 +357,28 @@ def cycle():
             else:
                 hype_buy_filter = 'AGUARDANDO — HYPE Spot lateral/misto; exige RSI>50 e volume>=1.5x no xHYPE.'
 
+    if x_quality.get('buy_blocked'):
+        hype_buy_filter = 'BLOQUEADO — volume xHYPE inválido no último candle fechado.'
+    elif hype_context.get('available') and any('volume do último candle fechado é zero' in w for w in (hype_context.get('data_warnings') or [])):
+        hype_buy_filter = 'BLOQUEADO — volume HYPE Spot inválido no último candle fechado.'
+    buy_score, score_parts = confirmation_score(buy_diag, hype_context, buy_signal)
+    risk_factor, risk_message = adaptive_risk(buy_diag.get('atr_pct'))
     # Venda simulada continua baseada nos gatilhos próprios do xHYPE; o HYPE
     # é filtro direcional de novas compras, não impede redução de inventário.
-    action_signal = (sell_signal if pf['xhype_free'] > 0 else None) or (buy_signal if pf['cash_free'] > 0 and buy_allowed else None)
+    score_allowed = buy_score >= settings.min_signal_score
+    action_signal = (sell_signal if pf['xhype_free'] > 0 and risk_factor > 0 else None) or (buy_signal if pf['cash_free'] > 0 and buy_allowed and score_allowed and risk_factor > 0 else None)
     diagnostics = sell_diag if action_signal and action_signal.get('side') == 'SELL' else buy_diag
     counts_day, counts_week = counts_since('day'), counts_since('week')
     current_open = open_trades()
     open_count = len(current_open)
     if buy_signal and pf['cash_free'] > 0 and not buy_allowed:
         diagnostics.setdefault('warnings', []).append(hype_buy_filter)
+    if buy_signal and buy_allowed and not score_allowed:
+        diagnostics.setdefault('warnings', []).append(f"Score {buy_score:.1f}/100 abaixo do mínimo {settings.min_signal_score:.0f}; compra bloqueada.")
+    if buy_signal and risk_factor <= 0:
+        diagnostics.setdefault('warnings', []).append(risk_message)
+    diagnostics.setdefault('warnings', []).extend(x_quality.get('warnings', []))
+    diagnostics.setdefault('warnings', []).extend((hype_context.get('data_warnings') or []) if hype_context.get('available') else [])
     if action_signal and current_open and any(t['side'] != action_signal['side'] for t in current_open):
         send('ℹ️ Novo sinal aguardando: há operação aberta no sentido oposto; o DomBot evita misturar posições compradas e vendas em aberto.')
         action_signal = None
@@ -352,7 +401,7 @@ def cycle():
             action_signal = None
         else:
             stop_distance = abs(action_signal['entry'] - action_signal['stop'])
-            risk_budget = equity * settings.risk_pct
+            risk_budget = equity * settings.risk_pct * risk_factor
             allocation_budget = equity * settings.max_allocation_pct
             risk_limited_qty = risk_budget / stop_distance if stop_distance > 0 else 0
             allocation_qty = allocation_budget / price if price > 0 else 0
@@ -368,7 +417,7 @@ def cycle():
                     send(f"⚠️ Sinal paper não executado: {error}")
                 elif trade_id:
                     send(f"🧪 NOVA OPERAÇÃO PAPER #{trade_id} — {action_signal['side']} xHYPE\nEstratégia: {action_signal['kind']}\nPreço: ${action_signal['entry']:.8f}\nQuantidade: {action_signal['quantity']:.8f} xHYPE\nValor: US${action_signal['notional']:.2f} (máx. {settings.max_allocation_pct:.0%} do patrimônio)\nStop: ${action_signal['stop']:.8f}\nAlvo: ${action_signal['target']:.8f}\nRisco estimado: US${action_signal['risk']:.2f} ({settings.risk_pct:.1%} do patrimônio)\nR:R: {action_signal['rr']:.2f}:1\nSomente simulação; nenhuma ordem real enviada.")
-    pf = portfolio_snapshot(price)
+    pf = record_equity_snapshot(price)
     try:
         record_context(hype_context, xhype_price=price)
     except Exception:
@@ -377,7 +426,9 @@ def cycle():
                        'trend': _trend(candles), 'signal': action_signal,
                        'action_signal': action_signal, 'diagnostics': diagnostics,
                        'hyperliquid': hype_context, 'hype_buy_filter': hype_buy_filter,
-                       'portfolio': pf}
+                       'portfolio': pf, 'buy_score': buy_score, 'score_parts': score_parts,
+                       'risk_factor': risk_factor, 'risk_message': risk_message,
+                       'data_warnings': x_quality.get('warnings', []) + (hype_context.get('data_warnings') or [])}
     send_hourly_report_if_due()
     send_daily_report_if_due()
     logging.info('Ciclo paper spot concluído: patrimônio US$%.2f.', pf['equity'])
@@ -386,7 +437,7 @@ def main():
     if settings.mode != 'paper': raise SystemExit('Projeto exclusivamente paper: MODE deve permanecer paper.')
     if not settings.birdeye_api_key: raise SystemExit('Configure BIRDEYE_API_KEY antes de iniciar.')
     if not settings.xhype_mint or not settings.wallet_address: raise SystemExit('Configure XHYPE_MINT e WALLET_ADDRESS.')
-    send('🟢 DomBot iniciado em MODO PAPER — somente xHYPE.\nSaldo xHYPE consultado apenas para leitura. Nenhuma transação real será enviada.')
+    send('🟢 DomBot iniciado em MODO PAPER — operações simuladas exclusivamente em xHYPE. HYPE Spot/USDC é somente referência. Nenhuma transação real será enviada.')
     next_cycle = time.monotonic()
     while True:
         now = time.monotonic()

@@ -1,0 +1,8 @@
+IMPORTANTE
+- Mescle os arquivos incluídos na pasta app/ com a pasta app/ do seu repositório.
+- Preserve app/telegram.py e qualquer outro arquivo do projeto que não esteja neste pacote.
+- Não substitua Dockerfile, requirements.txt, variáveis secretas, volume persistente nem DB_PATH.
+- O SQLite é preservado; apenas a tabela auxiliar paper_equity_history é criada com IF NOT EXISTS.
+- Adicione as novas variáveis do arquivo ENV-PERCENTUAIS-EXEMPLO.txt no Render.
+- Mantenha MODE=paper. Esta atualização não implementa nem permite execução real.
+- Faça backup do arquivo SQLite antes do deploy, sem apagar o original.

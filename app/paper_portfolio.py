@@ -48,8 +48,23 @@ def _db():
         UNIQUE(side, candle_time)
     )""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_paper_trades_status ON paper_trades(status)")
+    # Histórico adicional de patrimônio; não altera nem remove tabelas antigas.
+    db.execute("""CREATE TABLE IF NOT EXISTS paper_equity_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        observed_at INTEGER NOT NULL UNIQUE,
+        equity REAL NOT NULL,
+        peak_equity REAL NOT NULL,
+        drawdown_pct REAL NOT NULL
+    )""")
     db.commit()
     return db
+
+
+
+def is_initialized():
+    """Informa se o snapshot inicial já existe; não consulta a carteira on-chain."""
+    with _db() as db:
+        return db.execute("SELECT 1 FROM paper_portfolio WHERE id=1").fetchone() is not None
 
 
 def initialize(wallet_xhype: float, price: float):
@@ -73,9 +88,11 @@ def snapshot(price: float):
             COALESCE(SUM(CASE WHEN status='CLOSED' THEN pnl ELSE 0 END),0) pnl
             FROM paper_trades""").fetchone()
     equity = p['xhype_free'] * price + p['cash_free']
+    unrealized = sum(((price - float(t['entry'])) if t['side'] == 'BUY' else (float(t['entry']) - price)) * float(t['quantity']) for t in rows)
     return {**p, 'price': price, 'equity': equity, 'open_trades': rows,
             'open_count': len(rows), 'trade_count': int(counts['total'] or 0),
-            'closed_count': int(counts['closed'] or 0), 'realized_pnl': float(counts['pnl'] or 0)}
+            'closed_count': int(counts['closed'] or 0), 'realized_pnl': float(counts['pnl'] or 0),
+            'unrealized_pnl': unrealized}
 
 
 def open_trades():
@@ -84,8 +101,15 @@ def open_trades():
 
 
 def counts_since(period):
-    seconds = 86400 if period == 'day' else 7 * 86400
-    cutoff = int(time.time()) - seconds
+    now = datetime.now(ZoneInfo("America/Sao_Paulo"))
+    if period == "day":
+        start = datetime.combine(now.date(), datetime_time.min, tzinfo=now.tzinfo)
+    elif period == "week":
+        monday = now.date() - timedelta(days=now.weekday())
+        start = datetime.combine(monday, datetime_time.min, tzinfo=now.tzinfo)
+    else:
+        raise ValueError("Período deve ser 'day' ou 'week'.")
+    cutoff = int(start.timestamp())
     with _db() as db:
         return int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE opened_at>=?", (cutoff,)).fetchone()[0])
 
@@ -169,6 +193,57 @@ def close_triggered(candle):
 
 
 
+
+def update_trailing_stops(candle, atr: float):
+    """Ajusta stops somente após candle fechado; nunca afrouxa o stop existente."""
+    if not settings.trailing_stop_enabled or atr <= 0:
+        return []
+    changed = []
+    close = float(candle["close"])
+    with _db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute("SELECT * FROM paper_trades WHERE status='OPEN'").fetchall()
+        for t in rows:
+            entry, old_stop = float(t["entry"]), float(t["stop"])
+            initial_risk = abs(entry - old_stop)
+            if initial_risk <= 0:
+                continue
+            if t["side"] == "BUY":
+                favorable = close - entry
+                if favorable < initial_risk:
+                    continue
+                candidate = max(entry, close - settings.trailing_stop_atr_multiple * atr)
+                new_stop = max(old_stop, candidate)
+            else:
+                favorable = entry - close
+                if favorable < initial_risk:
+                    continue
+                candidate = min(entry, close + settings.trailing_stop_atr_multiple * atr)
+                new_stop = min(old_stop, candidate)
+            if (t["side"] == "BUY" and new_stop > old_stop) or (t["side"] == "SELL" and new_stop < old_stop):
+                db.execute("UPDATE paper_trades SET stop=? WHERE id=?", (new_stop, t["id"]))
+                changed.append({"id": t["id"], "side": t["side"], "old_stop": old_stop, "new_stop": new_stop})
+        db.commit()
+    return changed
+
+
+def record_equity_snapshot(price: float):
+    """Persiste patrimônio e drawdown em tabela auxiliar, sem tocar no histórico legado."""
+    snap = snapshot(price)
+    now = int(time.time())
+    with _db() as db:
+        prior_peak = db.execute("SELECT MAX(peak_equity) FROM paper_equity_history").fetchone()[0]
+        peak = max(float(prior_peak or 0), float(snap["equity"]))
+        drawdown = ((peak - snap["equity"]) / peak * 100) if peak > 0 else 0.0
+        db.execute("INSERT OR REPLACE INTO paper_equity_history (observed_at,equity,peak_equity,drawdown_pct) VALUES (?,?,?,?)",
+                   (now, snap["equity"], peak, drawdown))
+        max_dd = db.execute("SELECT COALESCE(MAX(drawdown_pct),0) FROM paper_equity_history").fetchone()[0]
+        db.commit()
+    snap["drawdown_pct"] = drawdown
+    snap["max_drawdown_pct"] = float(max_dd or 0)
+    return snap
+
+
 def realized_losses_since(period):
     """Soma perdas realizadas no dia/semana corrente, no fuso de São Paulo."""
     now = datetime.now(ZoneInfo("America/Sao_Paulo"))
@@ -196,5 +271,16 @@ def performance(price):
             SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END) wins,
             SUM(CASE WHEN pnl<0 THEN 1 ELSE 0 END) losses,
             COALESCE(SUM(pnl),0) pnl FROM paper_trades WHERE status='CLOSED'""").fetchone()
-    return {**s, 'closed': int(row['total'] or 0), 'wins': int(row['wins'] or 0),
-            'losses': int(row['losses'] or 0), 'realized_pnl': float(row['pnl'] or 0)}
+    wins, losses = int(row['wins'] or 0), int(row['losses'] or 0)
+    gross_profit = 0.0
+    gross_loss = 0.0
+    with _db() as db:
+        sums = db.execute("SELECT COALESCE(SUM(CASE WHEN pnl>0 THEN pnl ELSE 0 END),0), COALESCE(SUM(CASE WHEN pnl<0 THEN -pnl ELSE 0 END),0) FROM paper_trades WHERE status='CLOSED'").fetchone()
+        max_dd = db.execute("SELECT COALESCE(MAX(drawdown_pct),0) FROM paper_equity_history").fetchone()[0]
+    gross_profit, gross_loss = float(sums[0] or 0), float(sums[1] or 0)
+    return {**s, 'closed': int(row['total'] or 0), 'wins': wins,
+            'losses': losses, 'realized_pnl': float(row['pnl'] or 0),
+            'win_rate_pct': (wins / int(row['total']) * 100) if int(row['total'] or 0) else 0.0,
+            'profit_factor': (gross_profit / gross_loss) if gross_loss > 0 else (float('inf') if gross_profit > 0 else 0.0),
+            'gross_profit': gross_profit, 'gross_loss': gross_loss,
+            'max_drawdown_pct': float(max_dd or 0)}

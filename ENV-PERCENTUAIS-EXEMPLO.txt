@@ -1,4 +1,4 @@
-# DomBot PAPER spot xHYPE — variáveis de estratégia
+# DomBot PAPER xHYPE + HYPE Spot — estratégia e controles
 MODE=paper
 POLL_MINUTES=15
 HYPE_SPOT_PAIR=HYPE/USDC
@@ -12,6 +12,22 @@ WEEKLY_LOSS_LIMIT_PCT=0.10
 MAX_POSITIONS=5
 DAILY_TRADE_LIMIT=5
 WEEKLY_TRADE_LIMIT=25
-# Preserve também no Render as variáveis existentes:
+
+# Score, volatilidade e proteções de dados
+MIN_SIGNAL_SCORE=65
+ATR_REDUCE_THRESHOLD_PCT=1.5
+ATR_HIGH_THRESHOLD_PCT=3.0
+ATR_BLOCK_THRESHOLD_PCT=5.0
+TRAILING_STOP_ENABLED=true
+TRAILING_STOP_ATR_MULTIPLE=2.0
+MAX_CANDLE_AGE_MINUTES=35
+MAX_XHYPE_JUMP_PCT=18
+MAX_HYPE_JUMP_PCT=10
+
+# Premissas conservadoras do backtest offline (não afetam o PAPER ao vivo)
+BACKTEST_FEE_BPS=10
+BACKTEST_SLIPPAGE_BPS=5
+
+# Preserve no Render as variáveis existentes:
 # BIRDEYE_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
 # XHYPE_MINT, WALLET_ADDRESS, DB_PATH e SOLANA_RPC_URL.
