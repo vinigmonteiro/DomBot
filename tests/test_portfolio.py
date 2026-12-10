@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from app.config import settings
-from app.paper_portfolio import initialize, snapshot, open_trade, update_trailing_stops, close_triggered
+from app.paper_portfolio import initialize, snapshot, open_trade, update_trailing_stops, close_triggered, save_decision_context, _db
 
 class PortfolioTests(unittest.TestCase):
     def setUp(self):
@@ -11,6 +11,23 @@ class PortfolioTests(unittest.TestCase):
 
     def tearDown(self):
         object.__setattr__(settings, 'db_path', self.old_path)
+
+    def test_decision_context_is_added_and_persisted_without_resetting_portfolio(self):
+        initialize(500.0, 0.5)
+        trade_id, error = open_trade({'side':'SELL','kind':'BREAKDOWN','entry':0.5,
+            'stop':0.55,'target':0.35,'quantity':100.0,'notional':50.0,
+            'risk':5.0,'rr':3.0,'candle_time':123457})
+        self.assertIsNone(error)
+        context = {'reason':'Perda da mínima de 20 candles + volume', 'score':82.0,
+                   'risk_pct_equity':0.01, 'hype_context':{'trend':'BAIXA'}}
+        save_decision_context(trade_id, context)
+        with _db() as db:
+            row = db.execute('SELECT decision_context_json FROM paper_trades WHERE id=?', (trade_id,)).fetchone()
+            self.assertIn('Perda da mínima', row['decision_context_json'])
+            portfolio = db.execute('SELECT initial_xhype, xhype_free, cash_free FROM paper_portfolio WHERE id=1').fetchone()
+        self.assertAlmostEqual(portfolio['initial_xhype'], 500.0)
+        self.assertAlmostEqual(portfolio['xhype_free'], 400.0)
+        self.assertAlmostEqual(portfolio['cash_free'], 50.0)
 
     def test_sell_rebuy_and_trailing_stop_preserve_nonnegative_balances(self):
         initialize(500.0, 0.5)

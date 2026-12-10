@@ -85,3 +85,23 @@ def confirmation_score(xdiag: dict, hctx: dict | None, signal: dict | None):
     parts["Volatilidade"] = 5 if atr_pct is not None and 0 < atr_pct < settings.atr_high_threshold_pct else (2 if atr_pct is not None and atr_pct < settings.atr_block_threshold_pct else 0)
     score = sum(parts.values())
     return round(score, 1), parts
+
+
+def sell_confirmation_score(xdiag: dict, hctx: dict | None, signal: dict | None):
+    """Score descritivo SELL 0-100; informativo, não substitui gatilhos nem bloqueia redução de inventário."""
+    parts = {}
+    htrend = (hctx or {}).get("trend")
+    xtrend = (hctx or {}).get("xhype_trend") or xdiag.get("trend")
+    parts["Tendência HYPE"] = 20 if htrend == "BAIXA" else (8 if htrend == "LATERAL / MISTA" else 0)
+    parts["Tendência xHYPE"] = 20 if xtrend == "BAIXA" else (8 if xtrend == "LATERAL/MISTA" else 0)
+    rsi = xdiag.get("rsi")
+    parts["Momentum vendedor"] = 15 if rsi is not None and rsi < 40 else (8 if rsi is not None and rsi < 50 else 0)
+    vol = xdiag.get("volume_ratio")
+    parts["Volume"] = 15 if vol is not None and vol >= 1.5 else (10 if vol is not None and vol >= 1.15 else 0)
+    parts["Gatilho vendedor"] = 15 if signal else 0
+    corr = ((hctx or {}).get("correlations") or {}).get("15m", {}).get("correlation")
+    beta = ((hctx or {}).get("correlations") or {}).get("15m", {}).get("beta")
+    parts["Relação HYPE/xHYPE"] = 10 if corr is not None and corr >= 0.4 and beta is not None and beta > 0 else (5 if corr is not None and corr > 0 else 0)
+    atr_pct = xdiag.get("atr_pct")
+    parts["Volatilidade"] = 5 if atr_pct is not None and 0 < atr_pct < settings.atr_high_threshold_pct else (2 if atr_pct is not None and atr_pct < settings.atr_block_threshold_pct else 0)
+    return round(sum(parts.values()), 1), parts

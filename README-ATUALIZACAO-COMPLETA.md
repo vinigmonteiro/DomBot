@@ -16,10 +16,11 @@
 7. **Desempenho:** P&L realizado, P&L potencial das operações abertas, win rate, profit factor, drawdown atual/máximo observado, perdas realizadas diária/semanal, caixa, tokens e patrimônio.
 8. **Backtest offline:** `app/backtest.py` expõe `run_backtest(...)` e CLI JSON, com custos e slippage parametrizados. Não roda no loop de produção e não envia ordens. Para resultado útil, forneça centenas/milhares de candles alinhados; 120 candles são insuficientes para conclusão estatística.
 9. **Relatório horário:** saldo USD, saldo xHYPE, patrimônio, HYPE Spot, métricas dos dois ativos, score, risco adaptativo, limites, performance e alertas de qualidade de dados.
+10. **Racional por operação:** cada abertura BUY/SELL envia no Telegram o gatilho efetivo, checks confirmados/pendentes, indicadores xHYPE, contexto HYPE Spot, correlação/beta, score direcional informativo, risco em USD e % real do patrimônio, exposição, stop, alvo e condição de invalidação. O texto e o snapshot dos indicadores são persistidos em `paper_trades.decision_context_json` no momento da abertura.
 
 ## Preservação do SQLite
 - Não remover, renomear ou recriar o volume persistente do Render.
-- `paper_portfolio` e `paper_trades` existentes permanecem; a atualização apenas cria `paper_equity_history` com `CREATE TABLE IF NOT EXISTS`.
+- `paper_portfolio` e `paper_trades` existentes permanecem; a atualização cria `paper_equity_history` com `CREATE TABLE IF NOT EXISTS` e adiciona a coluna `decision_context_json` por migração `ALTER TABLE` aditiva, sem apagar registros.
 - Não executa `DROP TABLE`, não zera saldo e não altera a carteira inicial.
 - Fazer backup do arquivo SQLite antes do deploy. O backup é precaução; não substituir o banco em produção.
 - Manter exatamente `DB_PATH=/app/data/trading.db` no Render.
@@ -27,7 +28,7 @@
 ## Como atualizar
 1. Faça backup do banco persistente no Render, sem remover o original.
 2. Na branch `main`, copie/mescle os arquivos deste pacote para a pasta `app/`, sobrescrevendo os arquivos homônimos e **preservando `app/telegram.py` e os demais arquivos existentes que não estão neste pacote**.
-3. Não substitua `Dockerfile`, `requirements.txt` nem o volume persistente.
+3. Não substitua `Dockerfile`, `requirements.txt` nem o volume persistente. Preserve também `app/telegram.py` e os arquivos existentes não incluídos no ZIP.
 4. Atualize as variáveis adicionais conforme `ENV-PERCENTUAIS-EXEMPLO.txt`; preserve chaves e IDs existentes como variáveis secretas do Render.
 5. Faça deploy e verifique logs: HYPE Spot resolvido, candles válidos, primeiro ciclo concluído e relatório horário.
 
@@ -42,6 +43,12 @@
 - `MAX_XHYPE_JUMP_PCT=18`
 - `MAX_HYPE_JUMP_PCT=10`
 - `BACKTEST_FEE_BPS=10` e `BACKTEST_SLIPPAGE_BPS=5` (apenas backtest)
+
+## Alertas de racional por operação
+- O score exibido na venda é informativo e não é um bloqueio; o gatilho de venda continua sendo o conjunto de condições do `evaluate_sell`.
+- Para compras, o score mínimo continua sendo aplicado conforme `MIN_SIGNAL_SCORE`.
+- O percentual de risco no alerta é calculado como `risco_usd / patrimônio_na_abertura`, não simplesmente repetindo `RISK_PCT`; assim, o alerta não afirma incorretamente que toda operação arrisca exatamente 5%.
+- A condição de invalidação é o preço de stop definido na abertura. O HYPE Spot é contexto direcional e não é apresentado como gatilho direto para a venda.
 
 ## Backtest offline
 Prepare um JSON com `xhype_candles` e `hype_candles`, cada um uma lista cronológica de objetos `time`, `open`, `high`, `low`, `close`, `volume` (timestamps Unix em segundos). Execute:

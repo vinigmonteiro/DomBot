@@ -6,3 +6,6 @@ IMPORTANTE
 - Adicione as novas variáveis do arquivo ENV-PERCENTUAIS-EXEMPLO.txt no Render.
 - Mantenha MODE=paper. Esta atualização não implementa nem permite execução real.
 - Faça backup do arquivo SQLite antes do deploy, sem apagar o original.
+
+
+ATUALIZAÇÃO DESTA VERSÃO: alertas Telegram agora explicam o racional técnico de cada abertura BUY/SELL e registram snapshot JSON dos indicadores na tabela paper_trades. A migração adiciona apenas a coluna decision_context_json; não apaga nem redefine saldos ou histórico. Não são necessárias novas Environment Variables.

@@ -5,6 +5,7 @@ as tabelas antigas. A carteira é inicializada uma única vez com o saldo on-cha
 lido em modo somente leitura; reinícios não redefinem o saldo simulado.
 """
 import sqlite3
+import json
 import time
 from datetime import datetime, time as datetime_time, timedelta
 from zoneinfo import ZoneInfo
@@ -47,6 +48,11 @@ def _db():
         close_reason TEXT,
         UNIQUE(side, candle_time)
     )""")
+    # Migração aditiva: guarda a justificativa/indicadores exatamente na abertura.
+    trade_columns = {row["name"] for row in db.execute("PRAGMA table_info(paper_trades)").fetchall()}
+    for column in ("decision_context_json",):
+        if column not in trade_columns:
+            db.execute(f"ALTER TABLE paper_trades ADD COLUMN {column} TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS idx_paper_trades_status ON paper_trades(status)")
     # Histórico adicional de patrimônio; não altera nem remove tabelas antigas.
     db.execute("""CREATE TABLE IF NOT EXISTS paper_equity_history (
@@ -140,12 +146,20 @@ def open_trade(signal):
                 db.rollback(); return None, "Caixa simulado insuficiente para recompra."
             db.execute("UPDATE paper_portfolio SET cash_free=cash_free-?, xhype_free=xhype_free+? WHERE id=1", (notional, qty))
         cur = db.execute("""INSERT INTO paper_trades
-            (side,strategy,entry,stop,target,quantity,notional,risk_usd,rr,candle_time,opened_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (side, signal['kind'], signal['entry'], signal['stop'],
+            (side,strategy,entry,stop,target,quantity,notional,risk_usd,rr,candle_time,opened_at,decision_context_json)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (side, signal['kind'], signal['entry'], signal['stop'],
             signal['target'], qty, notional, qty*abs(signal['entry']-signal['stop']), signal['rr'],
-            signal['candle_time'], int(time.time())))
+            signal['candle_time'], int(time.time()), json.dumps(signal.get('decision_context', {}), ensure_ascii=False, sort_keys=True)))
         db.commit()
         return cur.lastrowid, None
+
+
+def save_decision_context(trade_id: int, context: dict):
+    """Persiste os indicadores/racional da abertura para auditoria posterior."""
+    payload = json.dumps(context, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    with _db() as db:
+        db.execute("UPDATE paper_trades SET decision_context_json=? WHERE id=?", (payload, trade_id))
+        db.commit()
 
 
 def close_triggered(candle):

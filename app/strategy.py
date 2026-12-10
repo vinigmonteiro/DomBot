@@ -120,7 +120,7 @@ def evaluate(symbol, candles, equity_usd, available_notional_usd):
         diag['reasons'].append('Dimensionamento da posição inválido.')
         return None, diag
 
-    signal = {'symbol': symbol, 'kind': signal_kind, 'entry': entry, 'stop': entry-stop_distance,
+    signal = {'side': 'BUY', 'symbol': symbol, 'kind': signal_kind, 'entry': entry, 'stop': entry-stop_distance,
               'target': target, 'quantity': quantity, 'notional': notional, 'risk': actual_risk,
               'rr': rr, 'reason': reason, 'candle_time': last['time']}
     diag['signal'] = signal_kind
@@ -147,15 +147,17 @@ def evaluate_sell(candles):
     avg_vol = mean(c['volume'] for c in recent)
     vol_ratio = last['volume'] / avg_vol if avg_vol > 0 else None
     volume_ok = avg_vol > 0 and last['volume'] >= avg_vol * 1.15
+    rsi = _rsi(closes)
     downtrend = sma20 < sma50
     breakdown = last['close'] < recent_low and volume_ok
     rejection = last['high'] >= sma20 and last['close'] < sma20 and last['close'] < last['open'] and downtrend
     signal_kind = 'BREAKDOWN' if downtrend and breakdown else ('REJEICAO_SMA20' if rejection else None)
     diag = {
         'trend': 'BAIXA' if downtrend and last['close'] < sma20 else ('ALTA' if last['close'] > sma20 > sma50 else 'LATERAL/MISTA'),
-        'price': last['close'], 'sma20': sma20, 'sma50': sma50, 'atr': atr,
+        'price': last['close'], 'sma20': sma20, 'sma50': sma50, 'atr': atr, 'rsi': rsi,
         'atr_pct': (atr / last['close'] * 100) if last['close'] else 0,
-        'volume_ratio': vol_ratio,
+        'volume_ratio': vol_ratio, 'recent_low_20': recent_low, 'average_volume': avg_vol,
+        'last_volume': last['volume'], 'last_open': last['open'], 'last_high': last['high'],
         'checks': {'SMA20<SMA50': downtrend, 'perda da mínima 20 candles + volume': breakdown,
                    'rejeição bearish na SMA20': rejection},
         'reasons': [], 'warnings': [],
@@ -173,9 +175,12 @@ def evaluate_sell(candles):
         return None, diag
     rr = max(settings.min_rr, min(settings.max_rr, 2.75))
     entry = last['close']
+    reason = ('Fechamento abaixo da mínima dos 20 candles anteriores, com SMA20 abaixo da SMA50 e volume >= 1,15x a média.'
+              if signal_kind == 'BREAKDOWN' else
+              'Candle tocou/rejeitou a SMA20, fechou abaixo dela e foi bearish, com SMA20 abaixo da SMA50.')
     signal = {'side': 'SELL', 'kind': signal_kind, 'entry': entry,
               'stop': entry + stop_distance, 'target': max(0.00000001, entry - rr * stop_distance),
               'quantity': 0.0, 'notional': 0.0, 'risk': 0.0, 'rr': rr,
-              'candle_time': last['time'], 'reason': 'Sinal vendedor confirmado por tendência e preço/volume.'}
+              'candle_time': last['time'], 'reason': reason}
     diag['signal'] = signal_kind
     return signal, diag

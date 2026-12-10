@@ -4,7 +4,7 @@ from statistics import mean
 from zoneinfo import ZoneInfo
 from .config import settings
 from .market import get_candles, get_wallet_token_balance, get_hype_spot_candles
-from .quality import validate_candles, adaptive_risk, confirmation_score
+from .quality import validate_candles, adaptive_risk, confirmation_score, sell_confirmation_score
 from .strategy import evaluate, evaluate_sell
 from .storage import (daily_report_already_sent, mark_daily_report_sent,
     hourly_report_already_sent, mark_hourly_report_sent)
@@ -197,6 +197,61 @@ def _hyperliquid_context(xhype_candles, hype_candles, spot_coin="HYPE/USDC"):
     }
 
 
+
+def _operation_rationale(signal, xdiag, hctx, score, score_parts, risk_factor, risk_message, equity):
+    """Monta e congela o racional a partir dos indicadores disponíveis na abertura."""
+    side = signal.get("side", "BUY")
+    checks = xdiag.get("checks", {}) or {}
+    passed = [name for name, ok in checks.items() if ok]
+    pending = [name for name, ok in checks.items() if not ok]
+    xtrend = xdiag.get("trend", "indisponível")
+    htrend = hctx.get("trend", "indisponível") if hctx.get("available") else "indisponível"
+    hline = (f"HYPE Spot {htrend}; preço ${hctx.get('price', 0):.6f}; RSI {hctx.get('rsi', 0):.1f}; "
+             f"ATR {hctx.get('atr_pct', 0):.2f}%; volume {hctx.get('volume_ratio'):.2f}x"
+             if hctx.get("available") and hctx.get("volume_ratio") is not None else
+             (f"HYPE Spot {htrend}; referência sem todos os indicadores." if hctx.get("available") else
+              f"HYPE Spot indisponível ({hctx.get('reason', 'sem dados')}); não foi usado como confirmação."))
+    corr = (hctx.get("correlations", {}).get("15m", {}).get("correlation") if hctx.get("available") else None)
+    beta = (hctx.get("correlations", {}).get("15m", {}).get("beta") if hctx.get("available") else None)
+    corr_line = f"Correlação 15m {corr:+.3f}; beta observado {beta:+.2f}x." if corr is not None and beta is not None else "Correlação/beta indisponíveis."
+    if side == "SELL":
+        rationale = signal.get("reason", "Gatilho vendedor confirmado pelos critérios técnicos do xHYPE.")
+        directional = "HYPE Spot é contexto; a venda reduz inventário xHYPE e não abre short."
+    else:
+        rationale = signal.get("reason", "Gatilho comprador confirmado pelos critérios técnicos do xHYPE.")
+        directional = f"Filtro HYPE: {hctx.get('buy_filter', 'sem informação adicional')}"
+    stop_distance = abs(float(signal['entry']) - float(signal['stop']))
+    risk_usd = float(signal.get("risk", 0))
+    risk_pct = (risk_usd / equity * 100) if equity > 0 else 0.0
+    exposure_pct = (float(signal.get("notional", 0)) / equity * 100) if equity > 0 else 0.0
+    reason_lines = [
+        f"🧠 RACIONAL — {'VENDA' if side == 'SELL' else 'COMPRA'} {signal.get('kind', 'SINAL')} xHYPE",
+        f"• Gatilho: {rationale}",
+        f"• xHYPE: tendência {xtrend}; preço ${xdiag.get('price', signal['entry']):.8f}; SMA20 ${xdiag.get('sma20', 0):.8f}; SMA50 ${xdiag.get('sma50', 0):.8f}.",
+        f"• Momentum/volatilidade: RSI {xdiag.get('rsi'):.1f}; ATR {xdiag.get('atr_pct', 0):.2f}%; volume {xdiag.get('volume_ratio'):.2f}x a média." if xdiag.get('rsi') is not None and xdiag.get('volume_ratio') is not None else f"• Momentum/volatilidade: RSI {xdiag.get('rsi') if xdiag.get('rsi') is not None else 'n/d'}; ATR {xdiag.get('atr_pct', 0):.2f}%; volume {xdiag.get('volume_ratio') if xdiag.get('volume_ratio') is not None else 'n/d'}.",
+        f"• Condições confirmadas: {', '.join(passed) if passed else 'gatilho retornado pela estratégia; ver observações abaixo'}.",
+        f"• Condições não confirmadas: {', '.join(pending) if pending else 'nenhuma'}.",
+        f"• {hline}", f"• {corr_line}", f"• Contexto direcional: {directional}",
+        f"• Score informativo: {score:.1f}/100 (mínimo configurado {settings.min_signal_score:.0f}; score não substitui os gatilhos).",
+        "• Componentes do score: " + ", ".join(f"{name} {value:.0f}" for name, value in score_parts.items()) + ".",
+        f"• Risco efetivo: US${risk_usd:.2f} ({risk_pct:.2f}% do patrimônio); limite-base {settings.risk_pct:.1%} × fator adaptativo {risk_factor:.0%}.",
+        f"• Exposição: US${signal.get('notional', 0):.2f} ({exposure_pct:.2f}% do patrimônio; teto {settings.max_allocation_pct:.0%}).",
+        f"• Gestão: stop ${signal['stop']:.8f} (distância ${stop_distance:.8f}); alvo ${signal['target']:.8f}; R:R {signal['rr']:.2f}:1.",
+        f"• Tese invalidada se o preço atingir o stop em ${signal['stop']:.8f}; o alvo está em ${signal['target']:.8f}.",
+        f"• Ajuste de risco: {risk_message}",
+    ]
+    context = {
+        "side": side, "kind": signal.get("kind"), "reason": rationale, "score": score,
+        "score_parts": score_parts, "xdiag": xdiag, "hype_context": hctx,
+        "risk_factor": risk_factor, "risk_message": risk_message,
+        "equity_at_entry": equity, "risk_usd": risk_usd, "risk_pct_equity": risk_pct,
+        "notional": signal.get("notional"), "exposure_pct_equity": exposure_pct,
+        "entry": signal.get("entry"), "stop": signal.get("stop"), "target": signal.get("target"),
+        "rr": signal.get("rr"), "candle_time": signal.get("candle_time"),
+    }
+    return "\n".join(reason_lines), context
+
+
 def send_hourly_report_if_due():
     global latest_snapshot
     now = datetime.now(SAO_PAULO)
@@ -361,11 +416,15 @@ def cycle():
         hype_buy_filter = 'BLOQUEADO — volume xHYPE inválido no último candle fechado.'
     elif hype_context.get('available') and any('volume do último candle fechado é zero' in w for w in (hype_context.get('data_warnings') or [])):
         hype_buy_filter = 'BLOQUEADO — volume HYPE Spot inválido no último candle fechado.'
-    buy_score, score_parts = confirmation_score(buy_diag, hype_context, buy_signal)
-    risk_factor, risk_message = adaptive_risk(buy_diag.get('atr_pct'))
+    if hype_context.get('available'):
+        hype_context['buy_filter'] = hype_buy_filter
+    buy_score, buy_score_parts = confirmation_score(buy_diag, hype_context, buy_signal)
+    sell_score, sell_score_parts = sell_confirmation_score(sell_diag, hype_context, sell_signal)
+    risk_factor, risk_message = adaptive_risk((sell_diag if sell_signal else buy_diag).get('atr_pct'))
     # Venda simulada continua baseada nos gatilhos próprios do xHYPE; o HYPE
     # é filtro direcional de novas compras, não impede redução de inventário.
     score_allowed = buy_score >= settings.min_signal_score
+    score_parts = buy_score_parts
     action_signal = (sell_signal if pf['xhype_free'] > 0 and risk_factor > 0 else None) or (buy_signal if pf['cash_free'] > 0 and buy_allowed and score_allowed and risk_factor > 0 else None)
     diagnostics = sell_diag if action_signal and action_signal.get('side') == 'SELL' else buy_diag
     counts_day, counts_week = counts_since('day'), counts_since('week')
@@ -416,7 +475,19 @@ def cycle():
                 if error:
                     send(f"⚠️ Sinal paper não executado: {error}")
                 elif trade_id:
-                    send(f"🧪 NOVA OPERAÇÃO PAPER #{trade_id} — {action_signal['side']} xHYPE\nEstratégia: {action_signal['kind']}\nPreço: ${action_signal['entry']:.8f}\nQuantidade: {action_signal['quantity']:.8f} xHYPE\nValor: US${action_signal['notional']:.2f} (máx. {settings.max_allocation_pct:.0%} do patrimônio)\nStop: ${action_signal['stop']:.8f}\nAlvo: ${action_signal['target']:.8f}\nRisco estimado: US${action_signal['risk']:.2f} ({settings.risk_pct:.1%} do patrimônio)\nR:R: {action_signal['rr']:.2f}:1\nSomente simulação; nenhuma ordem real enviada.")
+                    selected_score = sell_score if action_signal['side'] == 'SELL' else buy_score
+                    selected_parts = sell_score_parts if action_signal['side'] == 'SELL' else buy_score_parts
+                    rationale_text, decision_context = _operation_rationale(
+                        action_signal, diagnostics, hype_context, selected_score, selected_parts,
+                        risk_factor, risk_message, equity)
+                    action_signal['decision_context'] = decision_context
+                    # Atualiza o contexto persistido no registro recém-aberto; open_trade já recebeu o sinal,
+                    # portanto a gravação detalhada ocorre por função dedicada no módulo da carteira.
+                    from .paper_portfolio import save_decision_context
+                    save_decision_context(trade_id, decision_context)
+                    risk_pct_actual = (action_signal['risk'] / equity * 100) if equity > 0 else 0.0
+                    exposure_pct_actual = (action_signal['notional'] / equity * 100) if equity > 0 else 0.0
+                    send(f"🧪 NOVA OPERAÇÃO PAPER #{trade_id} — {action_signal['side']} xHYPE\nEstratégia: {action_signal['kind']}\nPreço: ${action_signal['entry']:.8f}\nQuantidade: {action_signal['quantity']:.8f} xHYPE\nValor: US${action_signal['notional']:.2f} ({exposure_pct_actual:.2f}% do patrimônio; teto {settings.max_allocation_pct:.0%})\nStop: ${action_signal['stop']:.8f}\nAlvo: ${action_signal['target']:.8f}\nRisco estimado: US${action_signal['risk']:.2f} ({risk_pct_actual:.2f}% do patrimônio; limite-base {settings.risk_pct:.1%})\nR:R: {action_signal['rr']:.2f}:1\n\n{rationale_text}\nSomente simulação; nenhuma ordem real enviada.")
     pf = record_equity_snapshot(price)
     try:
         record_context(hype_context, xhype_price=price)
@@ -426,7 +497,7 @@ def cycle():
                        'trend': _trend(candles), 'signal': action_signal,
                        'action_signal': action_signal, 'diagnostics': diagnostics,
                        'hyperliquid': hype_context, 'hype_buy_filter': hype_buy_filter,
-                       'portfolio': pf, 'buy_score': buy_score, 'score_parts': score_parts,
+                       'portfolio': pf, 'buy_score': buy_score, 'sell_score': sell_score, 'score_parts': score_parts,
                        'risk_factor': risk_factor, 'risk_message': risk_message,
                        'data_warnings': x_quality.get('warnings', []) + (hype_context.get('data_warnings') or [])}
     send_hourly_report_if_due()
