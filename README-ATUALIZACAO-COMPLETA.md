@@ -76,3 +76,12 @@ limites de perda diária/semanal, saldo disponível, filtros HYPE/xHYPE, valida�
 stops e alvos. As métricas de perdas diária/semanal continuam sendo controles financeiros,
 não limites de quantidade de operações. A função histórica `counts_since` pode permanecer no
 módulo da carteira, mas não participa mais da autorização de novas entradas nem dos relatórios.
+
+
+## Experimento isolado: stop de 10 ATR e alvo de 3 ATR
+
+- O backtest passa a usar `BACKTEST_STOP_ATR_MULTIPLE=10` e `BACKTEST_TARGET_ATR_MULTIPLE=3`.
+- A relação risco/retorno nominal é 0,30:1 (antes de taxas e slippage).
+- Os parâmetros são exclusivos do módulo `app/backtest.py`; `STOP_ATR_MULTIPLE`, trailing stop e os sinais do PAPER de produção não são modificados.
+- O risco financeiro no backtest continua sujeito ao orçamento `RISK_PCT` e ao teto de alocação `MAX_ALLOCATION_PCT`.
+- Não aplicar estes parâmetros à produção sem avaliar os resultados do backtest e aprovar uma alteração separada.
