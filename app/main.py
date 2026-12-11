@@ -261,7 +261,7 @@ def _operation_rationale(signal, xdiag, hctx, score, score_parts, risk_factor, r
         f"• {hline}", f"• {corr_line}", f"• Contexto direcional: {directional}",
         f"• Score informativo: {score:.1f}/100 (mínimo configurado {settings.min_signal_score:.0f}; score não substitui os gatilhos).",
         "• Componentes do score: " + ", ".join(f"{name} {value:.0f}" for name, value in score_parts.items()) + ".",
-        f"• Risco efetivo: US${risk_usd:.2f} ({risk_pct:.2f}% do patrimônio); limite-base {settings.risk_pct:.1%} × fator adaptativo {risk_factor:.0%}.",
+        f"• Risco efetivo: US${risk_usd:.2f} ({risk_pct:.2f}% do patrimônio); calculado pela quantidade × distância até o stop de {settings.stop_atr_multiple:g} ATR.",
         f"• Exposição: US${signal.get('notional', 0):.2f} ({exposure_pct:.2f}% do patrimônio; teto {settings.max_allocation_pct:.0%}).",
         f"• Gestão: stop ${signal['stop']:.8f} (distância ${stop_distance:.8f}); alvo ${signal['target']:.8f}; R:R {signal['rr']:.2f}:1.",
         f"• Tese invalidada se o preço atingir o stop em ${signal['stop']:.8f}; o alvo está em ${signal['target']:.8f}.",
@@ -333,7 +333,7 @@ def send_hourly_report_if_due():
     daily_cap = pf['equity'] * settings.daily_loss_limit_pct
     weekly_cap = pf['equity'] * settings.weekly_loss_limit_pct
     lines += ['', 'GESTÃO DE RISCO E DESEMPENHO',
-        f"Risco máximo/operação: {settings.risk_pct:.1%} | exposição máxima: {settings.max_allocation_pct:.0%}",
+        f"Stop/alvo: {settings.stop_atr_multiple:g} ATR / {settings.target_atr_multiple:g} ATR | exposição máxima: {settings.max_allocation_pct:.0%}",
         f"Perda realizada hoje: US${daily_loss:.2f}/US${daily_cap:.2f}",
         f"Perda realizada semana: US${weekly_loss:.2f}/US${weekly_cap:.2f}",
         f"P&L realizado acumulado: {_pnl_label(perf['realized_pnl'])}",
@@ -486,12 +486,12 @@ def cycle():
             action_signal = None
         else:
             stop_distance = abs(action_signal['entry'] - action_signal['stop'])
-            risk_budget = equity * settings.risk_pct * risk_factor
-            allocation_budget = equity * settings.max_allocation_pct
-            risk_limited_qty = risk_budget / stop_distance if stop_distance > 0 else 0
+            # Dimensionamento pela exposição disponível, sem teto-base de risco de 5%.
+            # O risco efetivo é quantidade × distância do stop.
+            allocation_budget = equity * settings.max_allocation_pct * risk_factor
             allocation_qty = allocation_budget / price if price > 0 else 0
             max_qty = pf['xhype_free'] if action_signal['side'] == 'SELL' else (pf['cash_free'] / price if price > 0 else 0)
-            action_signal['quantity'] = min(risk_limited_qty, allocation_qty, max_qty)
+            action_signal['quantity'] = min(allocation_qty, max_qty)
             action_signal['notional'] = action_signal['quantity'] * price
             action_signal['risk'] = action_signal['quantity'] * stop_distance
             if action_signal['quantity'] <= 0:
@@ -513,7 +513,7 @@ def cycle():
                     save_decision_context(trade_id, decision_context)
                     risk_pct_actual = (action_signal['risk'] / equity * 100) if equity > 0 else 0.0
                     exposure_pct_actual = (action_signal['notional'] / equity * 100) if equity > 0 else 0.0
-                    send(f"🧪 NOVA OPERAÇÃO PAPER #{trade_id} — {action_signal['side']} xHYPE\nEstratégia: {action_signal['kind']}\nPreço: ${action_signal['entry']:.8f}\nQuantidade: {action_signal['quantity']:.8f} xHYPE\nValor: US${action_signal['notional']:.2f} ({exposure_pct_actual:.2f}% do patrimônio; teto {settings.max_allocation_pct:.0%})\nStop: ${action_signal['stop']:.8f}\nAlvo: ${action_signal['target']:.8f}\nRisco estimado: US${action_signal['risk']:.2f} ({risk_pct_actual:.2f}% do patrimônio; limite-base {settings.risk_pct:.1%})\nR:R: {action_signal['rr']:.2f}:1\n\n{rationale_text}\nSomente simulação; nenhuma ordem real enviada.")
+                    send(f"🧪 NOVA OPERAÇÃO PAPER #{trade_id} — {action_signal['side']} xHYPE\nEstratégia: {action_signal['kind']}\nPreço: ${action_signal['entry']:.8f}\nQuantidade: {action_signal['quantity']:.8f} xHYPE\nValor: US${action_signal['notional']:.2f} ({exposure_pct_actual:.2f}% do patrimônio; teto {settings.max_allocation_pct:.0%})\nStop: ${action_signal['stop']:.8f}\nAlvo: ${action_signal['target']:.8f}\nRisco estimado: US${action_signal['risk']:.2f} ({risk_pct_actual:.2f}% do patrimônio; calculado pela distância do stop)\nR:R: {action_signal['rr']:.2f}:1\n\n{rationale_text}\nSomente simulação; nenhuma ordem real enviada.")
     pf = record_equity_snapshot(price)
     try:
         record_context(hype_context, xhype_price=price)

@@ -46,10 +46,8 @@ class Settings:
     weekly_loss_limit_pct: float = min(1.0, max(0.0, _float("WEEKLY_LOSS_LIMIT_PCT", 0.10)))
     min_rr: float = _float("MIN_RR", 2.5)
     max_rr: float = _float("MAX_RR", 3.0)
-    stop_atr_multiple: float = _float("STOP_ATR_MULTIPLE", 2.0)
-    # Parâmetros isolados do backtest; não alteram a estratégia PAPER de produção.
-    backtest_stop_atr_multiple: float = _float("BACKTEST_STOP_ATR_MULTIPLE", 10.0)
-    backtest_target_atr_multiple: float = _float("BACKTEST_TARGET_ATR_MULTIPLE", 3.0)
+    stop_atr_multiple: float = _float("STOP_ATR_MULTIPLE", 10.0)
+    target_atr_multiple: float = _float("TARGET_ATR_MULTIPLE", 3.0)
     min_signal_score: float = min(100.0, max(0.0, _float("MIN_SIGNAL_SCORE", 65.0)))
     atr_reduce_threshold_pct: float = _float("ATR_REDUCE_THRESHOLD_PCT", 1.5)
     atr_high_threshold_pct: float = _float("ATR_HIGH_THRESHOLD_PCT", 3.0)

@@ -111,12 +111,12 @@ def evaluate(symbol, candles, equity_usd, available_notional_usd):
     if stop_distance >= entry:
         diag['reasons'].append('Stop calculado maior ou igual ao preço de entrada.')
         return None, diag
-    risk_budget = equity_usd * settings.risk_pct
-    quantity = min(risk_budget / stop_distance, available_notional_usd / entry)
+    target_distance = settings.target_atr_multiple * atr
+    rr = target_distance / stop_distance if stop_distance > 0 else 0.0
+    target = entry + target_distance
+    quantity = min(available_notional_usd / entry, (equity_usd * settings.max_allocation_pct) / entry)
     notional, actual_risk = quantity * entry, quantity * stop_distance
-    rr = max(settings.min_rr, min(settings.max_rr, 2.75))
-    target = entry + rr * stop_distance
-    if quantity <= 0 or notional <= 0 or actual_risk > risk_budget + 0.01:
+    if quantity <= 0 or notional <= 0:
         diag['reasons'].append('Dimensionamento da posição inválido.')
         return None, diag
 
@@ -173,13 +173,14 @@ def evaluate_sell(candles):
     stop_distance = settings.stop_atr_multiple * atr
     if stop_distance <= 0:
         return None, diag
-    rr = max(settings.min_rr, min(settings.max_rr, 2.75))
     entry = last['close']
+    target_distance = settings.target_atr_multiple * atr
+    rr = target_distance / stop_distance if stop_distance > 0 else 0.0
     reason = ('Fechamento abaixo da mínima dos 20 candles anteriores, com SMA20 abaixo da SMA50 e volume >= 1,15x a média.'
               if signal_kind == 'BREAKDOWN' else
               'Candle tocou/rejeitou a SMA20, fechou abaixo dela e foi bearish, com SMA20 abaixo da SMA50.')
     signal = {'side': 'SELL', 'kind': signal_kind, 'entry': entry,
-              'stop': entry + stop_distance, 'target': max(0.00000001, entry - rr * stop_distance),
+              'stop': entry + stop_distance, 'target': max(0.00000001, entry - target_distance),
               'quantity': 0.0, 'notional': 0.0, 'risk': 0.0, 'rr': rr,
               'candle_time': last['time'], 'reason': reason}
     diag['signal'] = signal_kind

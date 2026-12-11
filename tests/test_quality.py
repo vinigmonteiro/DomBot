@@ -60,5 +60,26 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(sum(v for k, v in parts.items() if k.startswith("HYPE Spot")), 0)
         self.assertLess(score, 65)
 
+
+    def test_sell_strategy_uses_10_atr_stop_and_3_atr_target(self):
+        from app.strategy import evaluate_sell
+        candles = []
+        for i in range(80):
+            close = 1.0 - i * 0.001
+            candles.append({"time": i * 900, "open": close + 0.0005, "high": close + 0.001,
+                            "low": close - 0.001, "close": close, "volume": 100.0})
+        last = candles[-1]
+        last["close"] = min(c["low"] for c in candles[-21:-1]) - 0.01
+        last["open"] = last["close"] + 0.002
+        last["high"] = last["open"]
+        last["low"] = last["close"] - 0.002
+        last["volume"] = 300.0
+        signal, diag = evaluate_sell(candles + [dict(last, time=80*900)])
+        self.assertIsNotNone(signal, diag)
+        atr = diag["atr"]
+        self.assertAlmostEqual(signal["stop"] - signal["entry"], 10 * atr, places=8)
+        self.assertAlmostEqual(signal["entry"] - signal["target"], 3 * atr, places=8)
+        self.assertAlmostEqual(signal["rr"], 0.3, places=6)
+
 if __name__ == "__main__":
     unittest.main()

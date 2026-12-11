@@ -78,10 +78,12 @@ não limites de quantidade de operações. A função histórica `counts_since` 
 módulo da carteira, mas não participa mais da autorização de novas entradas nem dos relatórios.
 
 
-## Experimento isolado: stop de 10 ATR e alvo de 3 ATR
+## Configuração PAPER de produção: stop 10 ATR / alvo 3 ATR
 
-- O backtest passa a usar `BACKTEST_STOP_ATR_MULTIPLE=10` e `BACKTEST_TARGET_ATR_MULTIPLE=3`.
-- A relação risco/retorno nominal é 0,30:1 (antes de taxas e slippage).
-- Os parâmetros são exclusivos do módulo `app/backtest.py`; `STOP_ATR_MULTIPLE`, trailing stop e os sinais do PAPER de produção não são modificados.
-- O risco financeiro no backtest continua sujeito ao orçamento `RISK_PCT` e ao teto de alocação `MAX_ALLOCATION_PCT`.
-- Não aplicar estes parâmetros à produção sem avaliar os resultados do backtest e aprovar uma alteração separada.
+- `STOP_ATR_MULTIPLE=10`
+- `TARGET_ATR_MULTIPLE=3`
+- Aplicado a novas entradas BUY e SELL; operações já abertas mantêm os stops/alvos gravados.
+- Dimensionamento limitado à exposição máxima de 20% do patrimônio, ajustada pelo fator adaptativo de volatilidade, e pelo inventário/caixa disponível. O teto-base `RISK_PCT=5%` deixa de limitar o risco financeiro por operação.
+- O risco efetivo é calculado como quantidade × distância do stop. Os limites de perda diária/semanal e o máximo de cinco posições simultâneas permanecem ativos.
+- Relação nominal risco/retorno: 0,30:1 antes de taxas, slippage e execução. Configuração de risco elevado, exclusivamente PAPER.
+- Não alterar o SQLite persistente nem credenciais. Manter `MODE=paper` e `DB_PATH=/app/data/trading.db`.

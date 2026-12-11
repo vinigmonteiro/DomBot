@@ -19,25 +19,6 @@ def _atr(candles, period=14):
     return mean(trs[-period:]) if trs else 0.0
 
 
-def _apply_backtest_brackets(signal, atr):
-    """Aplica stop/alvo 10 ATR/3 ATR somente ao sinal simulado no backtest."""
-    if not signal or atr <= 0:
-        return signal
-    adjusted = dict(signal)
-    entry = float(adjusted["entry"])
-    stop_distance = settings.backtest_stop_atr_multiple * atr
-    target_distance = settings.backtest_target_atr_multiple * atr
-    if adjusted["side"] == "SELL":
-        adjusted["stop"] = entry + stop_distance
-        adjusted["target"] = max(0.00000001, entry - target_distance)
-    else:
-        adjusted["stop"] = entry - stop_distance
-        adjusted["target"] = entry + target_distance
-    adjusted["risk"] = float(adjusted.get("quantity", 0.0)) * stop_distance
-    adjusted["rr"] = (target_distance / stop_distance) if stop_distance > 0 else 0.0
-    return adjusted
-
-
 def _trend(candles):
     data = candles[:-1]
     if len(data) < 50:
@@ -121,9 +102,6 @@ def run_backtest(xhype_candles, hype_candles, initial_xhype=0.0, initial_cash=10
             equity = cash + tokens * price
             buy, diag = evaluate("xHYPE", xprefix, equity, cash)
             sell, sdiag = evaluate_sell(xprefix)
-            backtest_atr = _atr(xprefix)
-            buy = _apply_backtest_brackets(buy, backtest_atr)
-            sell = _apply_backtest_brackets(sell, backtest_atr)
             # HYPE spot em baixa bloqueia compras; divergência/lateral exige filtro reforçado.
             xtrend = diag.get("trend")
             allowed = htrend == "ALTA" and xtrend == "ALTA"
@@ -183,7 +161,7 @@ def run_backtest(xhype_candles, hype_candles, initial_xhype=0.0, initial_cash=10
             "max_drawdown_pct": max_dd, "open_position": position,
             "cash": cash, "xhype": tokens, "trade_log": trades,
             "assumptions": {"fee_bps": fee*10000, "slippage_bps": slip*10000,
-                            "stop_atr_multiple": settings.backtest_stop_atr_multiple, "target_atr_multiple": settings.backtest_target_atr_multiple, "note": "Backtest isolado com stop/alvo parametrizados; não altera PAPER de produção, não representa execução real nem garante resultado futuro."}}
+                            "note": "Backtest candle-a-candle; não representa execução real nem garante resultado futuro."}}
 
 if __name__ == "__main__":
     import argparse

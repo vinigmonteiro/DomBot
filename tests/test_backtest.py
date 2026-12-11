@@ -21,17 +21,3 @@ class BacktestTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
-
-
-    def test_backtest_brackets_use_10_atr_stop_and_3_atr_target(self):
-        from app.backtest import _apply_backtest_brackets
-        from app.config import settings
-        atr = 0.01
-        sell = _apply_backtest_brackets({"side": "SELL", "entry": 1.0, "quantity": 2.0}, atr)
-        self.assertAlmostEqual(sell["stop"], 1.0 + 10 * atr)
-        self.assertAlmostEqual(sell["target"], 1.0 - 3 * atr)
-        self.assertAlmostEqual(sell["rr"], 0.3)
-        self.assertAlmostEqual(sell["risk"], 2.0 * 10 * atr)
-        buy = _apply_backtest_brackets({"side": "BUY", "entry": 1.0, "quantity": 2.0}, atr)
-        self.assertAlmostEqual(buy["stop"], 1.0 - 10 * atr)
-        self.assertAlmostEqual(buy["target"], 1.0 + 3 * atr)
