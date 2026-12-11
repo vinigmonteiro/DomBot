@@ -23,7 +23,7 @@ def _rsi(closes, period=14):
     return 100 - (100 / (1 + rs))
 
 
-def evaluate(symbol, candles, equity_usd, available_notional_usd, *, stop_atr_multiple=None, target_rr=None):
+def evaluate(symbol, candles, equity_usd, available_notional_usd):
     """Retorna sinal (se houver) e diagnóstico das condições, sem alterar filtros."""
     diag = {'symbol': symbol, 'signal': None, 'reasons': [], 'warnings': []}
     if symbol != 'xHYPE':
@@ -107,15 +107,14 @@ def evaluate(symbol, candles, equity_usd, available_notional_usd, *, stop_atr_mu
         diag['reasons'].append('ATR inválido.')
         return None, diag
     entry = last['close']
-    stop_multiple = settings.stop_atr_multiple if stop_atr_multiple is None else float(stop_atr_multiple)
-    stop_distance = stop_multiple * atr
+    stop_distance = settings.stop_atr_multiple * atr
     if stop_distance >= entry:
         diag['reasons'].append('Stop calculado maior ou igual ao preço de entrada.')
         return None, diag
     risk_budget = equity_usd * settings.risk_pct
     quantity = min(risk_budget / stop_distance, available_notional_usd / entry)
     notional, actual_risk = quantity * entry, quantity * stop_distance
-    rr = (max(settings.min_rr, min(settings.max_rr, 2.75)) if target_rr is None else float(target_rr))
+    rr = max(settings.min_rr, min(settings.max_rr, 2.75))
     target = entry + rr * stop_distance
     if quantity <= 0 or notional <= 0 or actual_risk > risk_budget + 0.01:
         diag['reasons'].append('Dimensionamento da posição inválido.')
@@ -134,7 +133,7 @@ def analyze(symbol, candles, equity_usd, available_notional_usd):
     return signal
 
 
-def evaluate_sell(candles, *, stop_atr_multiple=None, target_rr=None):
+def evaluate_sell(candles):
     """Sinal de VENDA spot: reduz xHYPE em frações; nunca abre short."""
     data = candles[:-1]
     if len(data) < 50:
@@ -171,11 +170,10 @@ def evaluate_sell(candles, *, stop_atr_multiple=None, target_rr=None):
     if atr <= 0 or last['close'] <= 0:
         diag['reasons'].append('ATR/preço inválido para dimensionar venda.')
         return None, diag
-    stop_multiple = settings.stop_atr_multiple if stop_atr_multiple is None else float(stop_atr_multiple)
-    stop_distance = stop_multiple * atr
+    stop_distance = settings.stop_atr_multiple * atr
     if stop_distance <= 0:
         return None, diag
-    rr = (max(settings.min_rr, min(settings.max_rr, 2.75)) if target_rr is None else float(target_rr))
+    rr = max(settings.min_rr, min(settings.max_rr, 2.75))
     entry = last['close']
     reason = ('Fechamento abaixo da mínima dos 20 candles anteriores, com SMA20 abaixo da SMA50 e volume >= 1,15x a média.'
               if signal_kind == 'BREAKDOWN' else

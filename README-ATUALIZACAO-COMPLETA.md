@@ -66,10 +66,13 @@ O backtest é diagnóstico, não garantia de desempenho. Os resultados dependem 
 - Backtest sintético de fumaça.
 - Não foi realizado deploy, teste de API ao vivo, nem teste de integração no Render nesta sessão.
 
-## Experimento de range ampliado (somente backtesting)
 
-A versão experimental do backtest aceita `stop_atr_multiple=3.0` e `target_rr=3.0` por padrão. Com isso, o stop fica a 3 ATR e o alvo a 9 ATR (R:R 3:1). O dimensionamento deixa de impor o teto fixo de `RISK_PCT`: o risco financeiro resulta da quantidade (limitada a 20% do patrimônio por operação e aos saldos disponíveis) multiplicada pela distância até o stop. O risco, portanto, pode ser maior que o limite legado de 5%.
+## Remoção dos limites de quantidade de operações
 
-A estratégia de produção, o `RISK_PCT`, o stop configurado no Render, o banco `trading.db` e a carteira PAPER em execução não são alterados por este pacote. Para comparar com o perfil anterior no mesmo histórico, execute também `run_backtest(..., stop_atr_multiple=2.0, target_rr=2.75, risk_pct_cap=0.05)`. O experimento continua offline e não envia ordens.
-
-Na recompra SELL do backtest, a simulação utiliza apenas o caixa gerado pela venda; se não for suficiente, recompra parcialmente e registra `quantity_not_rebought`, sem vender xHYPE adicional para financiar a recompra.
+Esta versão remove os bloqueios por quantidade de operações iniciadas por dia e por semana.
+O DomBot PAPER pode abrir novas operações sempre que houver sinal válido e capacidade disponível.
+Continuam ativos: máximo de posições simultâneas (`MAX_POSITIONS`), alocação máxima por operação,
+limites de perda diária/semanal, saldo disponível, filtros HYPE/xHYPE, validação de dados,
+stops e alvos. As métricas de perdas diária/semanal continuam sendo controles financeiros,
+não limites de quantidade de operações. A função histórica `counts_since` pode permanecer no
+módulo da carteira, mas não participa mais da autorização de novas entradas nem dos relatórios.

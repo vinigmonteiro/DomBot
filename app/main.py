@@ -9,7 +9,7 @@ from .strategy import evaluate, evaluate_sell
 from .storage import (daily_report_already_sent, mark_daily_report_sent,
     hourly_report_already_sent, mark_hourly_report_sent)
 from .paper_portfolio import (initialize as initialize_portfolio, snapshot as portfolio_snapshot,
-    open_trades, counts_since, has_trade, open_trade, close_triggered, performance,
+    open_trades, has_trade, open_trade, close_triggered, performance,
     realized_losses_since, update_trailing_stops, record_equity_snapshot, is_initialized)
 
 from .telegram import send
@@ -313,8 +313,6 @@ def send_hourly_report_if_due():
     ]
     for t in open_items:
         lines.append(f"• #{t['id']} {t['side']} {t['quantity']:.6f} xHYPE | entrada ${t['entry']:.8f} | stop ${t['stop']:.8f} | alvo ${t['target']:.8f}")
-    lines += [f"Operações iniciadas hoje: {counts_since('day')}/{settings.daily_trade_limit}",
-              f"Operações iniciadas na semana: {counts_since('week')}/{settings.weekly_trade_limit}"]
     hctx = snap.get('hyperliquid', {'available': False})
     if hctx.get('available'):
         lines += ['', f"HYPE Spot/USDC — Hyperliquid ({hctx.get('spot_coin', '@spot')}): ${hctx['price']:.6f} | tendência {hctx['trend']} | variação 1h {hctx['change_1h_pct']:+.2f}%",
@@ -459,7 +457,6 @@ def cycle():
     score_parts = buy_score_parts
     action_signal = (sell_signal if pf['xhype_free'] > 0 and risk_factor > 0 else None) or (buy_signal if pf['cash_free'] > 0 and buy_allowed and score_allowed and risk_factor > 0 else None)
     diagnostics = sell_diag if action_signal and action_signal.get('side') == 'SELL' else buy_diag
-    counts_day, counts_week = counts_since('day'), counts_since('week')
     current_open = open_trades()
     open_count = len(current_open)
     if buy_signal and pf['cash_free'] > 0 and not buy_allowed:
@@ -483,9 +480,6 @@ def cycle():
             action_signal = None
         elif settings.weekly_loss_limit_pct > 0 and weekly_loss >= weekly_loss_cap:
             send(f"⛔ Sinal {action_signal['side']} ignorado: limite de perda semanal atingido (US${weekly_loss:.2f}/US${weekly_loss_cap:.2f}, {settings.weekly_loss_limit_pct:.1%} do patrimônio).")
-            action_signal = None
-        elif counts_day >= settings.daily_trade_limit or counts_week >= settings.weekly_trade_limit:
-            send(f"⛔ Sinal {action_signal['side']} ignorado: limite diário/semanal atingido ({counts_day}/{settings.daily_trade_limit}; {counts_week}/{settings.weekly_trade_limit}).")
             action_signal = None
         elif open_count >= settings.max_positions:
             send(f"ℹ️ Sinal {action_signal['side']} ignorado: limite de {settings.max_positions} operações abertas atingido.")

@@ -33,20 +33,8 @@ def _trend(candles):
 
 
 def run_backtest(xhype_candles, hype_candles, initial_xhype=0.0, initial_cash=1000.0,
-                 fee_bps=None, slippage_bps=None, stop_atr_multiple=3.0, target_rr=3.0,
-                 risk_pct_cap=None):
+                 fee_bps=None, slippage_bps=None):
     """Backtest conservador candle-a-candle; stop tem prioridade se stop/alvo na mesma vela."""
-    """
-    stop_atr_multiple/target_rr definem o range experimental. risk_pct_cap=None
-    remove o teto fixo de risco: o risco financeiro passa a ser consequência da
-    distância do stop e da posição, limitada pelo notional de 20% e pelos saldos.
-    Para reproduzir a configuração antiga, use stop_atr_multiple=2.0,
-    target_rr=2.75 e risk_pct_cap=0.05.
-    """
-    if float(stop_atr_multiple) <= 0 or float(target_rr) <= 0:
-        raise ValueError("stop_atr_multiple e target_rr devem ser positivos")
-    if risk_pct_cap is not None and not 0 < float(risk_pct_cap) <= 1:
-        raise ValueError("risk_pct_cap deve estar entre 0 e 1 ou ser None")
     fee = (settings.simulated_fee_bps if fee_bps is None else float(fee_bps)) / 10000
     slip = (settings.simulated_slippage_bps if slippage_bps is None else float(slippage_bps)) / 10000
     hmap = {int(c["time"]): c for c in hype_candles}
@@ -86,17 +74,20 @@ def run_backtest(xhype_candles, hype_candles, initial_xhype=0.0, initial_cash=10
                 else:
                     executed = exit_price * (1+slip)
                     cost = qty * executed * (1+fee)
-                    quantity_rebought = min(qty, cash / (executed * (1+fee))) if executed > 0 else 0.0
-                    actual_cost = quantity_rebought * executed * (1+fee)
-                    quantity_not_rebought = max(0.0, qty - quantity_rebought)
-                    cash = max(0.0, cash - actual_cost)
-                    tokens += quantity_rebought
-                    cost = actual_cost
+                    if cash < cost:
+                        shortage = cost - cash
+                        extra_qty = shortage / (executed * (1-fee))
+                        if tokens + 1e-12 < extra_qty:
+                            # Sem caixa/token para recomprar: mantém posição aberta, sem saldo negativo.
+                            position = position
+                            continue
+                        tokens -= extra_qty
+                        cash += extra_qty * executed * (1-fee)
+                    cash -= cost
+                    tokens += qty
                     pnl = position["proceeds"] - cost
                 trades.append({"side": side, "entry": position["entry"], "exit": executed,
-                               "quantity": qty, "quantity_rebought": quantity_rebought if side == "SELL" else qty,
-                               "quantity_not_rebought": quantity_not_rebought if side == "SELL" else 0.0,
-                               "pnl": pnl, "reason": reason,
+                               "quantity": qty, "pnl": pnl, "reason": reason,
                                "opened_at": position["time"], "closed_at": candle["time"]})
                 position = None
             elif position:
@@ -109,10 +100,8 @@ def run_backtest(xhype_candles, hype_candles, initial_xhype=0.0, initial_cash=10
                         position["stop"] = min(position["stop"], position["entry"], price+settings.trailing_stop_atr_multiple*atr)
         if not position:
             equity = cash + tokens * price
-            buy, diag = evaluate("xHYPE", xprefix, equity, cash,
-                                 stop_atr_multiple=stop_atr_multiple, target_rr=target_rr)
-            sell, sdiag = evaluate_sell(xprefix, stop_atr_multiple=stop_atr_multiple,
-                                        target_rr=target_rr)
+            buy, diag = evaluate("xHYPE", xprefix, equity, cash)
+            sell, sdiag = evaluate_sell(xprefix)
             # HYPE spot em baixa bloqueia compras; divergência/lateral exige filtro reforçado.
             xtrend = diag.get("trend")
             allowed = htrend == "ALTA" and xtrend == "ALTA"
@@ -124,10 +113,10 @@ def run_backtest(xhype_candles, hype_candles, initial_xhype=0.0, initial_cash=10
                 "correlations": {"15m": {"correlation": None, "beta": None}}}, buy)
             risk_factor, _ = adaptive_risk(diag.get("atr_pct"))
             if buy and allowed and score >= settings.min_signal_score and cash > 0 and risk_factor > 0:
+                risk_budget = equity * settings.risk_pct * risk_factor
                 allocation = equity * settings.max_allocation_pct
                 dist = buy["entry"] - buy["stop"]
-                risk_limited_qty = (equity * float(risk_pct_cap) * risk_factor / dist) if risk_pct_cap is not None and dist > 0 else float("inf")
-                qty = min(risk_limited_qty, allocation/buy["entry"], cash/buy["entry"])
+                qty = min(risk_budget/dist if dist > 0 else 0, allocation/buy["entry"], cash/buy["entry"])
                 if qty > 0:
                     entry = buy["entry"] * (1+slip)
                     cost = qty * entry * (1+fee)
@@ -138,9 +127,9 @@ def run_backtest(xhype_candles, hype_candles, initial_xhype=0.0, initial_cash=10
                                     "target": buy["target"], "quantity": qty, "cost": cost,
                                     "initial_risk": abs(buy["entry"]-buy["stop"]), "time": candle["time"]}
             elif sell and tokens > 0:
+                risk_budget = equity * settings.risk_pct * risk_factor
                 dist = sell["stop"] - sell["entry"]
-                risk_limited_qty = (equity * float(risk_pct_cap) * risk_factor / dist) if risk_pct_cap is not None and dist > 0 else float("inf")
-                qty = min(risk_limited_qty,
+                qty = min(risk_budget/dist if dist > 0 else 0,
                           equity*settings.max_allocation_pct/sell["entry"], tokens)
                 if qty > 0:
                     entry = sell["entry"] * (1-slip)
@@ -172,10 +161,7 @@ def run_backtest(xhype_candles, hype_candles, initial_xhype=0.0, initial_cash=10
             "max_drawdown_pct": max_dd, "open_position": position,
             "cash": cash, "xhype": tokens, "trade_log": trades,
             "assumptions": {"fee_bps": fee*10000, "slippage_bps": slip*10000,
-                            "stop_atr_multiple": float(stop_atr_multiple), "target_rr": float(target_rr),
-                            "risk_pct_cap": None if risk_pct_cap is None else float(risk_pct_cap),
-                            "max_allocation_pct": settings.max_allocation_pct,
-                            "note": "Backtest candle-a-candle; risco varia com distância do stop e quantidade; não representa execução real nem garante resultado futuro."}}
+                            "note": "Backtest candle-a-candle; não representa execução real nem garante resultado futuro."}}
 
 if __name__ == "__main__":
     import argparse
@@ -185,15 +171,10 @@ if __name__ == "__main__":
     parser.add_argument("candles_json", help="JSON com arrays xhype_candles e hype_candles")
     parser.add_argument("--initial-xhype", type=float, default=0.0)
     parser.add_argument("--initial-cash", type=float, default=1000.0)
-    parser.add_argument("--stop-atr", type=float, default=3.0)
-    parser.add_argument("--target-rr", type=float, default=3.0)
-    parser.add_argument("--risk-pct-cap", type=float, default=None, help="Teto legado de risco por trade; omitido = risco proporcional ao stop")
     args = parser.parse_args()
     payload = json.loads(Path(args.candles_json).read_text(encoding="utf-8"))
     result = run_backtest(payload["xhype_candles"], payload["hype_candles"],
-                          initial_xhype=args.initial_xhype, initial_cash=args.initial_cash,
-                          stop_atr_multiple=args.stop_atr, target_rr=args.target_rr,
-                          risk_pct_cap=args.risk_pct_cap)
+                          initial_xhype=args.initial_xhype, initial_cash=args.initial_cash)
     result.pop("trade_log", None)
     result.pop("open_position", None)
     print(json.dumps(result, ensure_ascii=False, indent=2))
